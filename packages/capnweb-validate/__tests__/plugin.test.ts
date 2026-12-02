@@ -5,7 +5,15 @@
 // Surface tests for marker exports, plugin adapters, transform context, and
 // build orchestration. Per-module rewrite behavior is covered separately.
 
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -37,10 +45,14 @@ import {
 import { __validateStub } from "../src/internal/core.js";
 import { validateStub } from "../src/index.js";
 import { capnwebValidate } from "../src/plugin.js";
-import { createTransformContext } from "../src/transform/context.js";
+import {
+  createTransformContext,
+  fileMatchesTransformFilters,
+  tryRealpath,
+} from "../src/transform/context.js";
 import { runBuild } from "../src/transform/run.js";
 import { transformModule } from "../src/transform/transform-module.js";
-import { createVirtualTransformContext } from "./helpers.js";
+import { createVirtualTransformContext, DECORATOR_SHIM } from "./helpers.js";
 
 describe("marker APIs throw before the transform runs", () => {
   // Each marker is `uncompiledMarker` underneath. Calling any of them at
@@ -74,7 +86,7 @@ describe("validateStub marker API", () => {
 describe("TransformContext stub", () => {
   it("createTransformContext returns the documented surface", () => {
     let ctx = createTransformContext({ cwd: "/tmp" });
-    expect(ctx.options).toEqual({ cwd: "/tmp" });
+    expect(ctx.options).toEqual({ cwd: realpathSync("/tmp") });
     expect(typeof ctx.listSourceFiles).toBe("function");
     expect(typeof ctx.invalidateFile).toBe("function");
     expect(typeof ctx.dispose).toBe("function");
@@ -628,6 +640,331 @@ export const main = asset;
       expect(existsSync(join(workspace, "shared/util.ts.bak"))).toBe(false);
       // Nothing written outside the out tree (no app/shared, no workspace/out).
       expect(existsSync(join(app, "shared"))).toBe(false);
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("symlinked directory paths", () => {
+  function setupSymlinkProject() {
+    // Canonicalize the parent workspace first so `realDir` and `linkDir` are
+    // guaranteed to differ on every OS (not just macOS /var -> /private/var).
+    let workspace = realpathSync(mkdtempSync(join(tmpdir(), "capnweb-validate-symlink-")));
+    let realDir = join(workspace, "real-project");
+    let linkDir = join(workspace, "link-project");
+    let srcDir = join(realDir, "src");
+    mkdirSync(srcDir, { recursive: true });
+    symlinkSync(realDir, linkDir);
+
+    writeFileSync(
+      join(realDir, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: {
+          target: "es2022",
+          module: "esnext",
+          moduleResolution: "bundler",
+          strict: true,
+          skipLibCheck: true,
+          types: [],
+        },
+        include: ["src/**/*.ts"],
+      }),
+    );
+    writeFileSync(join(srcDir, "capnweb.d.ts"), DECORATOR_SHIM + "\n");
+
+    let serviceCode = [
+      'import { RpcTarget } from "capnweb";',
+      'import { validateRpc } from "capnweb-validate";',
+      "",
+      "@validateRpc()",
+      "export class Greeter extends RpcTarget {",
+      "  greet(name: string): string {",
+      "    return `hello ${name}`;",
+      "  }",
+      "}",
+      "",
+    ].join("\n");
+    let markerCode = [
+      'import { RpcTarget } from "capnweb";',
+      'import { newWorkersRpcResponse } from "capnweb-validate/capnweb";',
+      "",
+      "class Api extends RpcTarget {",
+      "  ping(x: number): number {",
+      "    return x + 1;",
+      "  }",
+      "}",
+      "export function handler(req: Request) {",
+      "  return newWorkersRpcResponse(req, new Api());",
+      "}",
+      "",
+    ].join("\n");
+
+    writeFileSync(join(srcDir, "service.ts"), serviceCode);
+    writeFileSync(join(srcDir, "handler.ts"), markerCode);
+    writeFileSync(join(srcDir, "ignored.ts"), "export const ignored = 1;\n");
+
+    return { workspace, realDir, linkDir, serviceCode, markerCode };
+  }
+
+  it("tryRealpath canonicalizes existing prefixes for non-existent paths and globs", () => {
+    let { workspace, realDir, linkDir } = setupSymlinkProject();
+    try {
+      expect(tryRealpath(linkDir)).toBe(realDir);
+      expect(tryRealpath(join(linkDir, "does-not-exist", "nested.ts"))).toBe(
+        join(realDir, "does-not-exist", "nested.ts"),
+      );
+      expect(tryRealpath(join(linkDir, "src/**"))).toBe(join(realDir, "src/**"));
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it("fileMatchesTransformFilters matches include/exclude when cwd and fileName straddle a symlink", () => {
+    let { workspace, realDir, linkDir } = setupSymlinkProject();
+    try {
+      let realService = join(realDir, "src/service.ts");
+      let linkService = join(linkDir, "src/service.ts");
+      let realIgnored = join(realDir, "src/ignored.ts");
+      let linkIgnored = join(linkDir, "src/ignored.ts");
+      let outsideFile = join(workspace, "other.ts");
+
+      // Symlinked cwd + realpath fileName, and realpath cwd + symlinked fileName.
+      for (let [cwd, service, ignored] of [
+        [linkDir, realService, realIgnored],
+        [realDir, linkService, linkIgnored],
+        [linkDir, linkService, linkIgnored],
+      ] as const) {
+        expect(fileMatchesTransformFilters(service, { cwd, include: ["src/**"] })).toBe(true);
+        expect(fileMatchesTransformFilters(outsideFile, { cwd, include: ["src/**"] })).toBe(false);
+        expect(fileMatchesTransformFilters(ignored, { cwd, exclude: ["src/ignored.ts"] })).toBe(false);
+        expect(fileMatchesTransformFilters(service, { cwd, exclude: ["src/ignored.ts"] })).toBe(true);
+      }
+
+      // Absolute include/exclude patterns across opposite sides of the symlink.
+      expect(
+        fileMatchesTransformFilters(realService, {
+          cwd: realDir,
+          include: [join(linkDir, "src/**")],
+        }),
+      ).toBe(true);
+      expect(
+        fileMatchesTransformFilters(linkIgnored, {
+          cwd: linkDir,
+          exclude: [join(realDir, "src/ignored.ts")],
+        }),
+      ).toBe(false);
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it("getSourceFile and transformModule transform @validateRpc() and markers in both symlink directions", () => {
+    let { workspace, realDir, linkDir, serviceCode, markerCode } = setupSymlinkProject();
+    try {
+      let realService = join(realDir, "src/service.ts");
+      let linkService = join(linkDir, "src/service.ts");
+      let realHandler = join(realDir, "src/handler.ts");
+      let linkHandler = join(linkDir, "src/handler.ts");
+
+      // Direction 1: cwd & tsconfig via symlink; module IDs as realpath (and symlink).
+      let ctxFromLink = createTransformContext({
+        cwd: linkDir,
+        tsconfig: join(linkDir, "tsconfig.json"),
+        include: ["src/**"],
+      });
+      try {
+        expect(ctxFromLink.getSourceFile(realService)).toBeDefined();
+        expect(ctxFromLink.getSourceFile(linkService)).toBeDefined();
+
+        for (let id of [realService, linkService]) {
+          let out = transformModule(ctxFromLink, id, serviceCode);
+          expect(out).not.toBeNull();
+          expect(out!.code).toContain("__validateRpcClass");
+          expect(out!.code).not.toContain("@validateRpc()");
+        }
+        for (let id of [realHandler, linkHandler]) {
+          let out = transformModule(ctxFromLink, id, markerCode);
+          expect(out).not.toBeNull();
+          expect(out!.code).toContain("__cw.__newWorkersRpcResponseWithValidation");
+        }
+      } finally {
+        ctxFromLink.dispose();
+      }
+
+      // Direction 2: cwd & tsconfig via realpath; module IDs as symlink (and realpath).
+      let ctxFromReal = createTransformContext({
+        cwd: realDir,
+        tsconfig: join(realDir, "tsconfig.json"),
+        include: ["src/**"],
+      });
+      try {
+        expect(ctxFromReal.getSourceFile(linkService)).toBeDefined();
+        expect(ctxFromReal.getSourceFile(realService)).toBeDefined();
+
+        for (let id of [linkService, realService]) {
+          let out = transformModule(ctxFromReal, id, serviceCode);
+          expect(out).not.toBeNull();
+          expect(out!.code).toContain("__validateRpcClass");
+          expect(out!.code).not.toContain("@validateRpc()");
+        }
+        for (let id of [linkHandler, realHandler]) {
+          let out = transformModule(ctxFromReal, id, markerCode);
+          expect(out).not.toBeNull();
+          expect(out!.code).toContain("__cw.__newWorkersRpcResponseWithValidation");
+        }
+      } finally {
+        ctxFromReal.dispose();
+      }
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it("unplugin Vite adapter transforms @validateRpc() across symlinked cwd and module IDs", async () => {
+    let { workspace, realDir, linkDir, serviceCode } = setupSymlinkProject();
+    try {
+      let realService = join(realDir, "src/service.ts");
+      let linkService = join(linkDir, "src/service.ts");
+
+      for (let [cwd, tsconfig, id] of [
+        [linkDir, join(linkDir, "tsconfig.json"), realService],
+        [realDir, join(realDir, "tsconfig.json"), linkService],
+      ] as const) {
+        let plugin = capnwebValidate.vite({
+          cwd,
+          tsconfig,
+          include: ["src/**"],
+        }) as unknown as {
+          transformInclude(id: string): boolean;
+          transform(code: string, id: string): { code: string } | null;
+          buildEnd(): void;
+        };
+        try {
+          expect(plugin.transformInclude(id)).toBe(true);
+          let result = plugin.transform(serviceCode, id);
+          expect(result).not.toBeNull();
+          expect(result!.code).toContain("__validateRpcClass");
+          expect(result!.code).not.toContain("@validateRpc()");
+        } finally {
+          plugin.buildEnd();
+        }
+      }
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it("runBuild succeeds when cwd and tsconfig are passed through a symlinked directory", async () => {
+    let { workspace, linkDir } = setupSymlinkProject();
+    try {
+      let result = await runBuild({
+        cwd: linkDir,
+        tsconfig: join(linkDir, "tsconfig.json"),
+        out: ".out",
+      });
+      expect(result.transformed).toBe(2);
+      expect(result.skipped).toBe(0);
+      expect(existsSync(join(linkDir, ".out/src/service.ts"))).toBe(true);
+      expect(existsSync(join(linkDir, ".out/src/handler.ts"))).toBe(true);
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves in-project symlinks for include/exclude filters and getSourceFile", () => {
+    let { workspace, realDir, linkDir } = setupSymlinkProject();
+    try {
+      let externalShared = join(workspace, "external-shared");
+      let externalPkg = join(workspace, "external-pkg");
+      mkdirSync(externalShared, { recursive: true });
+      mkdirSync(externalPkg, { recursive: true });
+      mkdirSync(join(realDir, "node_modules"), { recursive: true });
+
+      writeFileSync(join(externalShared, "util.ts"), "export const shared = 1;\n");
+      writeFileSync(join(externalPkg, "index.ts"), "export const pkg = 1;\n");
+      symlinkSync(externalShared, join(realDir, "src/shared"));
+      symlinkSync(externalPkg, join(realDir, "node_modules/linked-pkg"));
+
+      let realSharedFile = join(realDir, "src/shared/util.ts");
+      let linkSharedFile = join(linkDir, "src/shared/util.ts");
+      let realPkgFile = join(realDir, "node_modules/linked-pkg/index.ts");
+      let linkPkgFile = join(linkDir, "node_modules/linked-pkg/index.ts");
+
+      for (let [cwd, sharedFile, pkgFile] of [
+        [realDir, realSharedFile, realPkgFile],
+        [linkDir, linkSharedFile, linkPkgFile],
+        [linkDir, realSharedFile, realPkgFile],
+        [realDir, linkSharedFile, linkPkgFile],
+      ] as const) {
+        expect(fileMatchesTransformFilters(sharedFile, { cwd, include: ["src/**"] })).toBe(true);
+        expect(fileMatchesTransformFilters(pkgFile, { cwd, exclude: ["node_modules"] })).toBe(false);
+      }
+
+      // Absolute include pattern across opposite sides of the cwd symlink still
+      // matches the in-project symlink path.
+      expect(
+        fileMatchesTransformFilters(realSharedFile, {
+          cwd: realDir,
+          include: [join(linkDir, "src/**")],
+        }),
+      ).toBe(true);
+
+      // Program source listing and getSourceFile keep working for in-project
+      // symlinks under symlinked cwd/module IDs.
+      let ctx = createTransformContext({
+        cwd: linkDir,
+        tsconfig: join(linkDir, "tsconfig.json"),
+        include: ["src/**"],
+      });
+      try {
+        let listed = [...ctx.listSourceFiles()];
+        expect(listed.some((f) => f.endsWith("/src/shared/util.ts"))).toBe(true);
+        expect(ctx.getSourceFile(realSharedFile)).toBeDefined();
+        expect(ctx.getSourceFile(linkSharedFile)).toBeDefined();
+      } finally {
+        ctx.dispose();
+      }
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it("runBuild handles absolute --out under a symlinked cwd and rejects --out symlinked to cwd or a parent", async () => {
+    let { workspace, realDir, linkDir } = setupSymlinkProject();
+    try {
+      // Absolute --out inside symlinked cwd succeeds and writes inside .out.
+      let absOut = join(linkDir, ".out-abs");
+      let result = await runBuild({
+        cwd: linkDir,
+        tsconfig: join(linkDir, "tsconfig.json"),
+        out: absOut,
+      });
+      expect(result.transformed).toBe(2);
+      expect(result.skipped).toBe(0);
+      expect(existsSync(join(realDir, ".out-abs/src/service.ts"))).toBe(true);
+
+      // --out symlink pointing to cwd itself must be rejected.
+      let outToCwd = join(workspace, "out-to-cwd");
+      symlinkSync(realDir, outToCwd);
+      await expect(
+        runBuild({
+          cwd: linkDir,
+          tsconfig: join(linkDir, "tsconfig.json"),
+          out: outToCwd,
+        }),
+      ).rejects.toThrow(/--out must not be the project directory or a parent/);
+
+      // --out symlink pointing to a parent of cwd must be rejected.
+      let outToParent = join(workspace, "out-to-parent");
+      symlinkSync(workspace, outToParent);
+      await expect(
+        runBuild({
+          cwd: linkDir,
+          tsconfig: join(linkDir, "tsconfig.json"),
+          out: outToParent,
+        }),
+      ).rejects.toThrow(/--out must not be the project directory or a parent/);
     } finally {
       rmSync(workspace, { recursive: true, force: true });
     }

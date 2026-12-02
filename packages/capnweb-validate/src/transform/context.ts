@@ -4,7 +4,8 @@
 
 // Long-lived state shared across per-module transforms in one build. One instance per plugin.
 
-import { basename, isAbsolute, relative, resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import ts from "typescript";
 
 import type { ValidationMode } from "../internal/core.js";
@@ -24,6 +25,32 @@ export type TransformContextOptions = {
 
 function normalizePath(path: string): string {
   return path.replace(/\\/g, "/");
+}
+
+/**
+ * Canonicalize symlinks via `realpathSync`, walking up to the nearest existing
+ * ancestor when the path itself does not exist yet (e.g. a virtual id or glob
+ * pattern under a symlinked directory such as macOS `/var` -> `/private/var`).
+ */
+export function tryRealpath(path: string): string {
+  let resolved = resolve(path);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    let tail: string[] = [];
+    let cur = resolved;
+    while (true) {
+      let parent = dirname(cur);
+      if (parent === cur) return resolved;
+      tail.push(basename(cur));
+      cur = parent;
+      try {
+        return join(realpathSync(cur), ...tail.reverse());
+      } catch {
+        // Keep walking up until an existing ancestor is found.
+      }
+    }
+  }
 }
 
 function hasGlob(pattern: string): boolean {
@@ -62,16 +89,112 @@ function globToRegExp(pattern: string): RegExp {
   return new RegExp(`${source}$`);
 }
 
+type CachedCwd = {
+  rawCwd: string;
+  realCwd: string;
+  originalRawCwd?: string;
+};
+
+type NormalizedFilterFile = {
+  abs: string;
+  rel: string;
+};
+
+const cwdCache = new WeakMap<TransformContextOptions, CachedCwd>();
+
+function isInsideOrEqual(parent: string, child: string): boolean {
+  let rel = relative(parent, child);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+function resolveCwdPair(options: TransformContextOptions): CachedCwd {
+  let rawCwd = resolve(options.cwd ?? process.cwd());
+  let cached = cwdCache.get(options);
+  if (cached && cached.rawCwd === rawCwd) {
+    return cached;
+  }
+  let entry: CachedCwd = { rawCwd, realCwd: tryRealpath(rawCwd) };
+  cwdCache.set(options, entry);
+  return entry;
+}
+
+/**
+ * Rewrite only a symlinked `cwd` prefix of `absPath` to `realCwd`, leaving
+ * symlinks *inside* the project intact so in-project links (e.g.
+ * `src/shared -> ../../shared` or `node_modules/pkg -> ../packages/pkg`)
+ * keep their project-relative paths for `include`/`exclude` matching.
+ */
+function canonicalizeCwdPrefix(
+  absPath: string,
+  rawCwd: string,
+  realCwd: string,
+  originalRawCwd?: string
+): string {
+  if (isInsideOrEqual(realCwd, absPath)) {
+    return absPath;
+  }
+  if (rawCwd !== realCwd && isInsideOrEqual(rawCwd, absPath)) {
+    return join(realCwd, relative(rawCwd, absPath));
+  }
+  if (
+    originalRawCwd &&
+    originalRawCwd !== realCwd &&
+    originalRawCwd !== rawCwd &&
+    isInsideOrEqual(originalRawCwd, absPath)
+  ) {
+    return join(realCwd, relative(originalRawCwd, absPath));
+  }
+
+  // `absPath` may still reach `realCwd` through a different symlinked prefix
+  // (e.g. `cwd` is `/private/var/...` while the module id came via `/var/...`).
+  // Walk ancestors so only the prefix resolving to `realCwd` is swapped.
+  let cur = absPath;
+  let tail: string[] = [];
+  let fallbackRealpath: string | undefined;
+  while (true) {
+    try {
+      let realCur = realpathSync(cur);
+      if (fallbackRealpath === undefined) {
+        fallbackRealpath = tail.length
+          ? join(realCur, ...tail.slice().reverse())
+          : realCur;
+      }
+      if (realCur === realCwd) {
+        return tail.length ? join(realCwd, ...tail.reverse()) : realCwd;
+      }
+      // Once an ancestor is already canonical, no higher ancestor can be a
+      // symlink resolving to `realCwd` (since `absPath` is not lexically
+      // inside `realCwd`).
+      if (realCur === cur) break;
+    } catch {
+      // Path segment does not exist yet (e.g. virtual id or glob suffix).
+    }
+    let parent = dirname(cur);
+    if (parent === cur) break;
+    tail.push(basename(cur));
+    cur = parent;
+  }
+
+  return fallbackRealpath ?? absPath;
+}
+
 function matchesPattern(
-  fileName: string,
-  cwd: string,
+  file: NormalizedFilterFile,
+  cwdPair: CachedCwd,
   pattern: string
 ): boolean {
-  let clean = fileName.split("?", 1)[0]!.split("#", 1)[0]!;
-  let abs = normalizePath(resolve(cwd, clean));
-  let rel = normalizePath(relative(cwd, abs));
-  let normalizedPattern = normalizePath(pattern);
-  let target = isAbsolute(pattern) ? abs : rel;
+  let patternIsAbsolute = isAbsolute(pattern);
+  let normalizedPattern = normalizePath(
+    patternIsAbsolute
+      ? canonicalizeCwdPrefix(
+          resolve(pattern),
+          cwdPair.rawCwd,
+          cwdPair.realCwd,
+          cwdPair.originalRawCwd
+        )
+      : pattern
+  );
+  let target = patternIsAbsolute ? file.abs : file.rel;
 
   if (!hasGlob(normalizedPattern)) {
     let bare = normalizedPattern.replace(/\/$/, "");
@@ -89,16 +212,32 @@ export function fileMatchesTransformFilters(
   fileName: string,
   options: TransformContextOptions = {}
 ): boolean {
-  let cwd = resolve(options.cwd ?? process.cwd());
   let include = options.include;
   let exclude = options.exclude;
+  if (!include?.length && !exclude?.length) {
+    return true;
+  }
+
+  let cwdPair = resolveCwdPair(options);
+  let clean = fileName.split("?", 1)[0]!.split("#", 1)[0]!;
+  let canonical = canonicalizeCwdPrefix(
+    resolve(cwdPair.rawCwd, clean),
+    cwdPair.rawCwd,
+    cwdPair.realCwd,
+    cwdPair.originalRawCwd
+  );
+  let file: NormalizedFilterFile = {
+    abs: normalizePath(canonical),
+    rel: normalizePath(relative(cwdPair.realCwd, canonical)),
+  };
+
   if (
     include?.length &&
-    !include.some((p) => matchesPattern(fileName, cwd, p))
+    !include.some((p) => matchesPattern(file, cwdPair, p))
   ) {
     return false;
   }
-  if (exclude?.some((p) => matchesPattern(fileName, cwd, p))) {
+  if (exclude?.some((p) => matchesPattern(file, cwdPair, p))) {
     return false;
   }
   return true;
@@ -122,8 +261,10 @@ export interface TransformContext {
 
 export function createTransformContext(
     options: TransformContextOptions = {}): TransformContext {
-  let cwd = resolve(options.cwd ?? process.cwd());
+  let rawCwd = resolve(options.cwd ?? process.cwd());
+  let cwd = tryRealpath(rawCwd);
   let publicOptions: TransformContextOptions = { ...options, cwd };
+  cwdCache.set(publicOptions, { rawCwd: cwd, realCwd: cwd, originalRawCwd: rawCwd });
   let program: ts.Program | null = null;
   let checker: ts.TypeChecker | null = null;
 
@@ -133,9 +274,10 @@ export function createTransformContext(
     // An explicit path resolves directly; otherwise walk up from cwd. Either
     // way, a missing file yields the same actionable error below rather than a
     // lower-level read failure.
-    let tsconfigPath = options.tsconfig
+    let rawTsconfigPath = options.tsconfig
       ? resolve(cwd, options.tsconfig)
       : ts.findConfigFile(cwd, ts.sys.fileExists, "tsconfig.json");
+    let tsconfigPath = rawTsconfigPath ? tryRealpath(rawTsconfigPath) : undefined;
     if (!tsconfigPath || !ts.sys.fileExists(tsconfigPath)) {
       throw new Error(
         `capnweb-validate: tsconfig not found ` +
@@ -190,7 +332,7 @@ export function createTransformContext(
       for (let sf of prog.getSourceFiles()) {
         if (sf.isDeclarationFile) continue;
         if (sf.fileName.includes("/node_modules/")) continue;
-        if (!fileMatchesTransformFilters(sf.fileName, { ...options, cwd })) {
+        if (!fileMatchesTransformFilters(sf.fileName, publicOptions)) {
           continue;
         }
         files.push(sf.fileName);
@@ -208,7 +350,35 @@ export function createTransformContext(
     },
 
     getSourceFile(id: string): ts.SourceFile | undefined {
-      return ensureProgram().getSourceFile(id);
+      let prog = ensureProgram();
+      let lookup = (candidate: string): ts.SourceFile | undefined => {
+        let normalized = normalizePath(candidate);
+        let sf = prog.getSourceFile(normalized);
+        if (sf) return sf;
+        return candidate !== normalized ? prog.getSourceFile(candidate) : undefined;
+      };
+
+      let direct = prog.getSourceFile(id);
+      if (direct) return direct;
+
+      let normalizedId = normalizePath(id);
+      if (normalizedId !== id) {
+        let normalized = prog.getSourceFile(normalizedId);
+        if (normalized) return normalized;
+      }
+
+      let rawAbs = resolve(rawCwd, id);
+      let prefixCanonical = canonicalizeCwdPrefix(rawAbs, rawCwd, cwd);
+      if (prefixCanonical !== id && prefixCanonical !== normalizedId) {
+        let byPrefix = lookup(prefixCanonical);
+        if (byPrefix) return byPrefix;
+      }
+
+      let real = tryRealpath(rawAbs);
+      if (real !== prefixCanonical && real !== id && real !== normalizedId) {
+        return lookup(real);
+      }
+      return undefined;
     },
 
     invalidateFile(_id: string): void {

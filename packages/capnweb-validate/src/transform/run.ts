@@ -14,6 +14,7 @@ import ts from "typescript";
 import {
   createTransformContext,
   TransformContextOptions,
+  tryRealpath,
 } from "./context.js";
 import { transformModule } from "./transform-module.js";
 
@@ -150,9 +151,17 @@ async function hasSymlinkParentPathPart(
 }
 
 export async function runBuild(options: BuildOptions): Promise<BuildResult> {
-  let cwd = resolve(options.cwd ?? process.cwd());
-  let out = resolve(cwd, options.out);
-  if (isInsideOrEqual(out, cwd)) {
+  let rawCwd = resolve(options.cwd ?? process.cwd());
+  let cwd = tryRealpath(rawCwd);
+  // Canonicalize a symlinked cwd prefix (e.g. macOS /var -> /private/var) so
+  // `relative(cwd, id)` matches the canonical paths emitted by TransformContext,
+  // while leaving any symlinked segments inside `options.out` intact for the
+  // check below.
+  let out = isAbsolute(options.out) && isInsideOrEqual(rawCwd, resolve(options.out))
+    ? resolve(cwd, relative(rawCwd, resolve(options.out)))
+    : resolve(cwd, options.out);
+  let realOut = tryRealpath(out);
+  if (isInsideOrEqual(realOut, cwd)) {
     throw new Error(
       `capnweb-validate: --out must not be the project directory or a parent ` +
       `of it (cwd=${cwd}, out=${out}).`,
@@ -180,7 +189,7 @@ export async function runBuild(options: BuildOptions): Promise<BuildResult> {
   let assetRefs = new Set<string>();
   try {
     for (let id of context.listSourceFiles()) {
-      if (isInsideOrEqual(out, id)) continue;
+      if (isInsideOrEqual(realOut, id)) continue;
       let dest = resolve(out, relative(cwd, id));
       // A source file outside cwd (e.g. an included sibling dir) maps to a dest
       // that escapes --out and could clobber unrelated files. Skip it rather
