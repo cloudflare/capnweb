@@ -4,7 +4,8 @@
 
 // Long-lived state shared across per-module transforms in one build. One instance per plugin.
 
-import { basename, isAbsolute, relative, resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import ts from "typescript";
 
 import type { ValidationMode } from "../internal/core.js";
@@ -24,6 +25,32 @@ export type TransformContextOptions = {
 
 function normalizePath(path: string): string {
   return path.replace(/\\/g, "/");
+}
+
+/**
+ * Canonicalize symlinks via `realpathSync`, walking up to the nearest existing
+ * ancestor when the path itself does not exist yet (e.g. a virtual id or glob
+ * pattern under a symlinked directory such as macOS `/var` -> `/private/var`).
+ */
+export function tryRealpath(path: string): string {
+  let resolved = resolve(path);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    let tail: string[] = [];
+    let cur = resolved;
+    while (true) {
+      let parent = dirname(cur);
+      if (parent === cur) return resolved;
+      tail.push(basename(cur));
+      cur = parent;
+      try {
+        return join(realpathSync(cur), ...tail.reverse());
+      } catch {
+        // Keep walking up until an existing ancestor is found.
+      }
+    }
+  }
 }
 
 function hasGlob(pattern: string): boolean {
@@ -68,10 +95,14 @@ function matchesPattern(
   pattern: string
 ): boolean {
   let clean = fileName.split("?", 1)[0]!.split("#", 1)[0]!;
-  let abs = normalizePath(resolve(cwd, clean));
-  let rel = normalizePath(relative(cwd, abs));
-  let normalizedPattern = normalizePath(pattern);
-  let target = isAbsolute(pattern) ? abs : rel;
+  let resolvedFile = tryRealpath(resolve(cwd, clean));
+  let abs = normalizePath(resolvedFile);
+  let rel = normalizePath(relative(cwd, resolvedFile));
+  let patternIsAbsolute = isAbsolute(pattern);
+  let normalizedPattern = normalizePath(
+    patternIsAbsolute ? tryRealpath(pattern) : pattern
+  );
+  let target = patternIsAbsolute ? abs : rel;
 
   if (!hasGlob(normalizedPattern)) {
     let bare = normalizedPattern.replace(/\/$/, "");
@@ -89,7 +120,7 @@ export function fileMatchesTransformFilters(
   fileName: string,
   options: TransformContextOptions = {}
 ): boolean {
-  let cwd = resolve(options.cwd ?? process.cwd());
+  let cwd = tryRealpath(options.cwd ?? process.cwd());
   let include = options.include;
   let exclude = options.exclude;
   if (
@@ -122,7 +153,7 @@ export interface TransformContext {
 
 export function createTransformContext(
     options: TransformContextOptions = {}): TransformContext {
-  let cwd = resolve(options.cwd ?? process.cwd());
+  let cwd = tryRealpath(options.cwd ?? process.cwd());
   let publicOptions: TransformContextOptions = { ...options, cwd };
   let program: ts.Program | null = null;
   let checker: ts.TypeChecker | null = null;
@@ -133,9 +164,10 @@ export function createTransformContext(
     // An explicit path resolves directly; otherwise walk up from cwd. Either
     // way, a missing file yields the same actionable error below rather than a
     // lower-level read failure.
-    let tsconfigPath = options.tsconfig
+    let rawTsconfigPath = options.tsconfig
       ? resolve(cwd, options.tsconfig)
       : ts.findConfigFile(cwd, ts.sys.fileExists, "tsconfig.json");
+    let tsconfigPath = rawTsconfigPath ? tryRealpath(rawTsconfigPath) : undefined;
     if (!tsconfigPath || !ts.sys.fileExists(tsconfigPath)) {
       throw new Error(
         `capnweb-validate: tsconfig not found ` +
@@ -208,7 +240,26 @@ export function createTransformContext(
     },
 
     getSourceFile(id: string): ts.SourceFile | undefined {
-      return ensureProgram().getSourceFile(id);
+      let prog = ensureProgram();
+      let direct = prog.getSourceFile(id);
+      if (direct) return direct;
+
+      let normalizedId = normalizePath(id);
+      if (normalizedId !== id) {
+        let normalized = prog.getSourceFile(normalizedId);
+        if (normalized) return normalized;
+      }
+
+      let real = tryRealpath(resolve(cwd, id));
+      let normalizedReal = normalizePath(real);
+      if (normalizedReal !== id && normalizedReal !== normalizedId) {
+        let byReal = prog.getSourceFile(normalizedReal);
+        if (byReal) return byReal;
+      }
+      if (real !== normalizedReal && real !== id) {
+        return prog.getSourceFile(real);
+      }
+      return undefined;
     },
 
     invalidateFile(_id: string): void {
