@@ -871,4 +871,102 @@ describe("symlinked directory paths", () => {
       rmSync(workspace, { recursive: true, force: true });
     }
   });
+
+  it("preserves in-project symlinks for include/exclude filters and getSourceFile", () => {
+    let { workspace, realDir, linkDir } = setupSymlinkProject();
+    try {
+      let externalShared = join(workspace, "external-shared");
+      let externalPkg = join(workspace, "external-pkg");
+      mkdirSync(externalShared, { recursive: true });
+      mkdirSync(externalPkg, { recursive: true });
+      mkdirSync(join(realDir, "node_modules"), { recursive: true });
+
+      writeFileSync(join(externalShared, "util.ts"), "export const shared = 1;\n");
+      writeFileSync(join(externalPkg, "index.ts"), "export const pkg = 1;\n");
+      symlinkSync(externalShared, join(realDir, "src/shared"));
+      symlinkSync(externalPkg, join(realDir, "node_modules/linked-pkg"));
+
+      let realSharedFile = join(realDir, "src/shared/util.ts");
+      let linkSharedFile = join(linkDir, "src/shared/util.ts");
+      let realPkgFile = join(realDir, "node_modules/linked-pkg/index.ts");
+      let linkPkgFile = join(linkDir, "node_modules/linked-pkg/index.ts");
+
+      for (let [cwd, sharedFile, pkgFile] of [
+        [realDir, realSharedFile, realPkgFile],
+        [linkDir, linkSharedFile, linkPkgFile],
+        [linkDir, realSharedFile, realPkgFile],
+        [realDir, linkSharedFile, linkPkgFile],
+      ] as const) {
+        expect(fileMatchesTransformFilters(sharedFile, { cwd, include: ["src/**"] })).toBe(true);
+        expect(fileMatchesTransformFilters(pkgFile, { cwd, exclude: ["node_modules"] })).toBe(false);
+      }
+
+      // Absolute include pattern across opposite sides of the cwd symlink still
+      // matches the in-project symlink path.
+      expect(
+        fileMatchesTransformFilters(realSharedFile, {
+          cwd: realDir,
+          include: [join(linkDir, "src/**")],
+        }),
+      ).toBe(true);
+
+      // Program source listing and getSourceFile keep working for in-project
+      // symlinks under symlinked cwd/module IDs.
+      let ctx = createTransformContext({
+        cwd: linkDir,
+        tsconfig: join(linkDir, "tsconfig.json"),
+        include: ["src/**"],
+      });
+      try {
+        let listed = [...ctx.listSourceFiles()];
+        expect(listed.some((f) => f.endsWith("/src/shared/util.ts"))).toBe(true);
+        expect(ctx.getSourceFile(realSharedFile)).toBeDefined();
+        expect(ctx.getSourceFile(linkSharedFile)).toBeDefined();
+      } finally {
+        ctx.dispose();
+      }
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it("runBuild handles absolute --out under a symlinked cwd and rejects --out symlinked to cwd or a parent", async () => {
+    let { workspace, realDir, linkDir } = setupSymlinkProject();
+    try {
+      // Absolute --out inside symlinked cwd succeeds and writes inside .out.
+      let absOut = join(linkDir, ".out-abs");
+      let result = await runBuild({
+        cwd: linkDir,
+        tsconfig: join(linkDir, "tsconfig.json"),
+        out: absOut,
+      });
+      expect(result.transformed).toBe(2);
+      expect(result.skipped).toBe(0);
+      expect(existsSync(join(realDir, ".out-abs/src/service.ts"))).toBe(true);
+
+      // --out symlink pointing to cwd itself must be rejected.
+      let outToCwd = join(workspace, "out-to-cwd");
+      symlinkSync(realDir, outToCwd);
+      await expect(
+        runBuild({
+          cwd: linkDir,
+          tsconfig: join(linkDir, "tsconfig.json"),
+          out: outToCwd,
+        }),
+      ).rejects.toThrow(/--out must not be the project directory or a parent/);
+
+      // --out symlink pointing to a parent of cwd must be rejected.
+      let outToParent = join(workspace, "out-to-parent");
+      symlinkSync(workspace, outToParent);
+      await expect(
+        runBuild({
+          cwd: linkDir,
+          tsconfig: join(linkDir, "tsconfig.json"),
+          out: outToParent,
+        }),
+      ).rejects.toThrow(/--out must not be the project directory or a parent/);
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
 });
