@@ -2205,6 +2205,55 @@ describe("map() over RPC", () => {
     await pumpMicrotasks();
     expect(disposed).toBe(true);
   });
+
+  it("releases same-session import captures without leaking", async () => {
+    let helperDisposedCount = 0;
+    class Helper extends RpcTarget {
+      ping() { return "pong"; }
+      add(x: number) { return x + 10; }
+      pair(other: RpcStub<Helper>, x: number) { return other.add(x); }
+      [Symbol.dispose]() { ++helperDisposedCount; }
+    }
+    class Row extends RpcTarget {
+      constructor(private n: number) { super(); }
+      use(helper: RpcStub<Helper>) { return helper.add(this.n); }
+    }
+    class Api extends RpcTarget {
+      makeHelper() { return new Helper(); }
+      rows() { return [new Row(1), new Row(2)]; }
+      nums() { return [3, 4]; }
+    }
+
+    await using harness = new TestHarness(new Api());
+    {
+      using cap = await harness.stub.makeHelper();
+      let {promise: apiPromise, resolve: resolveApi} = Promise.withResolvers<RpcStub<Api>>();
+      using wrappedApi = new RpcPromise<Api>(apiPromise);
+      using pendingHelper = wrappedApi.makeHelper();
+      resolveApi(harness.stub.dup());
+      await pumpMicrotasks();
+
+      using rows = harness.stub.rows();
+      using nums = harness.stub.nums();
+
+      // Documented argument capture with .dup() consumes the dup without leaking.
+      expect(await rows.map(row => row.use(cap.dup()))).toStrictEqual([11, 12]);
+      expect(await cap.ping()).toBe("pong");
+
+      // Receiver captures dup internally and are released after sendMap().
+      expect(await nums.map(n => cap.add(n))).toStrictEqual([13, 14]);
+      expect(await nums.map(n => cap.pair(cap.dup(), n))).toStrictEqual([13, 14]);
+
+      // Settled PromiseStubHook resolving directly to an RpcImportHook takes the import branch.
+      expect(await nums.map(n => pendingHelper.add(n))).toStrictEqual([13, 14]);
+      expect(await rows.map(row => row.use(pendingHelper.dup()))).toStrictEqual([11, 12]);
+      expect(await pendingHelper.ping()).toBe("pong");
+      expect(helperDisposedCount).toBe(0);
+    }
+
+    await pumpMicrotasks();
+    expect(helperDisposedCount).toBe(2);
+  });
 });
 
 describe("stub disposal over RPC", () => {
@@ -3297,6 +3346,143 @@ describe("constructing RpcPromise from a promise", () => {
     expect(await stub.increment(2)).toBe(3);
     let resolved = await stub;
     expect(await resolved.increment(3)).toBe(6);
+  });
+
+  it("pipelines same-session calls through a settled wrapper without bouncing", async () => {
+    class Api extends RpcTarget {
+      produce(kind: "stream" | "string"): ReadableStream<Uint8Array> | string {
+        if (kind === "string") return "hello";
+        return new ReadableStream({
+          start(c) {
+            c.enqueue(new TextEncoder().encode("hello"));
+            c.close();
+          },
+        });
+      }
+      async consume(value: ReadableStream<Uint8Array> | string): Promise<string> {
+        return typeof value === "string" ? value : await new Response(value).text();
+      }
+    }
+
+    await using harness = new TestHarness(new Api());
+    using wrapped = new RpcPromise<Api>(Promise.resolve(harness.stub.dup()));
+    await wrapped;
+    harness.clientTransport.sentLog.length = 0;
+
+    {
+      using str = wrapped.produce("string");
+      expect(await wrapped.consume(str)).toBe("hello");
+    }
+    expect(harness.clientTransport.sentLog.filter(m => !m.startsWith('["release"'))).toStrictEqual([
+      '["push",["pipeline",0,["produce"],["string"]]]',
+      '["push",["pipeline",0,["consume"],[["pipeline",1]]]]',
+      '["pull",2]',
+    ]);
+
+    harness.clientTransport.sentLog.length = 0;
+    {
+      using stream = wrapped.produce("stream");
+      expect(await wrapped.consume(stream)).toBe("hello");
+    }
+    expect(harness.clientTransport.sentLog.filter(m => !m.startsWith('["release"'))).toStrictEqual([
+      '["push",["pipeline",0,["produce"],["stream"]]]',
+      '["push",["pipeline",0,["consume"],[["pipeline",3]]]]',
+      '["pull",4]',
+    ]);
+  });
+
+  it("pipelines a promise produced while pending once the wrapper settles", async () => {
+    class Api extends RpcTarget {
+      produce() { return "hello"; }
+      consume(value: string) { return value.toUpperCase(); }
+    }
+
+    await using harness = new TestHarness(new Api());
+    let {promise, resolve} = Promise.withResolvers<RpcStub<Api>>();
+    using wrapped = new RpcPromise<Api>(promise);
+
+    using produced = wrapped.produce();
+    resolve(harness.stub.dup());
+    await pumpMicrotasks();
+
+    harness.clientTransport.sentLog.length = 0;
+    expect(await wrapped.consume(produced)).toBe("HELLO");
+    expect(harness.clientTransport.sentLog.filter(m => !m.startsWith('["release"'))).toStrictEqual([
+      '["push",["pipeline",0,["consume"],[["pipeline",1]]]]',
+      '["pull",2]',
+    ]);
+  });
+
+  it("preserves e-order across queued and re-entrant calls during settlement", async () => {
+    let order: number[] = [];
+    let {promise, resolve} = Promise.withResolvers<RpcStub<Recorder>>();
+    let wrapped!: RpcPromise<Recorder>;
+    let p2: RpcPromise<number> | undefined;
+
+    class Recorder extends RpcTarget {
+      record(n: number) {
+        order.push(n);
+        if (n === 1) {
+          // Re-entrant call while queued call 3 is still pending on `wrapped`.
+          p2 = wrapped.record(2);
+        }
+        return n;
+      }
+    }
+
+    wrapped = new RpcPromise<Recorder>(promise);
+    using _w = wrapped;
+    let p1 = wrapped.record(1);
+    let p3 = wrapped.record(3);
+
+    resolve(new RpcStub(new Recorder()));
+    await Promise.all([p1, p3]);
+    await p2;
+    await wrapped.record(4);
+
+    expect(order).toStrictEqual([1, 3, 2, 4]);
+  });
+
+  it("uses settled fast paths cleanly for errors, get(), map(), and post-dispose calls", async () => {
+    class Api extends RpcTarget {
+      get label() { return "ok"; }
+      getNums() { return [1, 2, 3]; }
+      double(n: number) { return n * 2; }
+      square(n: number) { return n * n; }
+    }
+
+    await using harness = new TestHarness(new Api());
+    using wrapped = new RpcPromise<Api>(Promise.resolve(harness.stub.dup()));
+    await wrapped;
+
+    // get() and map() fast paths on a settled wrapper.
+    expect(await wrapped.label).toBe("ok");
+    using wrappedNums = new RpcPromise<number[]>(Promise.resolve(harness.stub.getNums()));
+    await pumpMicrotasks();
+    expect(await wrappedNums.map(n => harness.stub.double(n))).toStrictEqual([2, 4, 6]);
+
+    // After dispose(), calls through a derived property promise reject rather than racing dispose.
+    let targetDisposed = false;
+    class LocalBox extends RpcTarget {
+      #c = new Counter(1);
+      get counter() { return this.#c; }
+      [Symbol.dispose]() { targetDisposed = true; }
+    }
+    let localWrapped = new RpcPromise<LocalBox>(Promise.resolve(new RpcStub(new LocalBox())));
+    await pumpMicrotasks();
+    let propPromise = localWrapped.counter;
+    localWrapped[Symbol.dispose]();
+    await expect(() => propPromise.increment(1)).rejects.toThrow("disposed");
+    expect(targetDisposed).toBe(true);
+
+    // Unserializable args and aborted sessions reject the returned promise rather than throwing synchronously.
+    let badArg = wrapped.square(Symbol("bad") as unknown as number);
+    await expect(() => badArg).rejects.toThrow();
+
+    harness.clientTransport.forceReceiveError(new Error("disconnected"));
+    await pumpMicrotasks();
+    let afterAbort = wrapped.square(2);
+    await expect(() => afterAbort).rejects.toThrow("disconnected");
   });
 });
 
