@@ -4769,6 +4769,7 @@ describe("ReadableStream over RPC", () => {
   }
 
   it("can read a ReadableStream off a settled result even after disposing the result", async () => {
+    let duplicateCanceled = false;
     class StreamProvider extends RpcTarget {
       getObject() {
         return {
@@ -4781,11 +4782,15 @@ describe("ReadableStream over RPC", () => {
           })
         };
       }
-      getDuplicate() {
+      getDuplicate(open = false) {
+        duplicateCanceled = false;
         let stream = new ReadableStream<string>({
           start(controller) {
             controller.enqueue("dup");
-            controller.close();
+            if (!open) controller.close();
+          },
+          cancel() {
+            duplicateCanceled = true;
           },
         });
         return { a: stream, b: stream };
@@ -4842,22 +4847,46 @@ describe("ReadableStream over RPC", () => {
       expect(await readAll(s1)).toStrictEqual([]);
     }
 
-    // Duplicate references to the same stream inside one owned payload share one refcount.
+    // Duplicate references to the same stream inside one return payload share one refcount state:
+    // disposing the original result must NOT cancel while copied aliases stay live, and disposing
+    // the alias must cancel with zero leaked refcounts (both settled and pipelined paths).
     {
       using local = new RpcStub(new StreamProvider());
       let a: ReadableStream<string>;
       let b: ReadableStream<string>;
       {
-        using promise = local.getDuplicate();
+        using promise = local.getDuplicate(true);
         using _result = await promise;
         a = await promise.a;
         b = await promise.b;
         expect(b).toBe(a);
       }
       await pumpMicrotasks();
+      expect(duplicateCanceled).toBe(false);
       (a as unknown as Disposable)[Symbol.dispose]();
       await pumpMicrotasks();
-      expect(await readAll(a)).toStrictEqual([]);
+      expect(duplicateCanceled).toBe(true);
+
+      // Same check when the alias is read without awaiting/deep-copying the outer return payload.
+      let pAlias: ReadableStream<string>;
+      {
+        using promise = local.getDuplicate(true);
+        pAlias = await promise.a;
+      }
+      await pumpMicrotasks();
+      expect(duplicateCanceled).toBe(false);
+      (pAlias as unknown as Disposable)[Symbol.dispose]();
+      await pumpMicrotasks();
+      expect(duplicateCanceled).toBe(true);
+      // And a duplicate stream remains readable after disposing the original settled result.
+      let readableAlias: ReadableStream<string>;
+      {
+        using promise = local.getDuplicate();
+        using _result = await promise;
+        readableAlias = await promise.a;
+      }
+      await pumpMicrotasks();
+      expect(await readAll(readableAlias)).toStrictEqual(["dup"]);
     }
 
     // Repeatedly awaiting the same stream promise does not chain extra disposers or leak.
