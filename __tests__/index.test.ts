@@ -5015,16 +5015,20 @@ describe("ReadableStream over RPC", () => {
           })),
         };
       }
-      getDeepCounter() {
+      gates: Array<PromiseWithResolvers<Counter>> = [];
+      getGatedBox() {
+        let gate = Promise.withResolvers<Counter>();
+        this.gates.push(gate);
         return {
-          a: new RpcPromise(Promise.resolve({
-            c: new RpcPromise(Promise.resolve(new Counter(10))),
-          })),
+          box: {
+            inner: new RpcPromise(gate.promise),
+          },
         };
       }
     }
 
-    await using backend = new TestHarness(new BoxServer());
+    let server = new BoxServer();
+    await using backend = new TestHarness(server);
     await using broker = new TestHarness(backend.stub.dup());
 
     // Forwarded two-level nested promise ending in a ReadableStream.
@@ -5033,26 +5037,35 @@ describe("ReadableStream over RPC", () => {
       expect(await readAll(res.a.s)).toStrictEqual(["deep-1", "deep-2"]);
     }
 
-    // Shared pulling entry gives independent lifetimes when two holders pull a nested stub.
-    {
-      using outer = backend.stub.getDeepCounter();
-      let innerCopy = outer.a;
-      let a1 = await outer;
-      let a2 = await innerCopy;
-      a1[Symbol.dispose]();
+    // Shared pulling entry gives independent lifetimes when two pulls share a pending inner
+    // promise via unwrapStubAndDup() -> sharePulling() with no extra upstream push.
+    for (let disposeOuterFirst of [true, false]) {
+      using outer = backend.stub.getGatedBox();
+      let outerDone = outer.then(v => v);
       await pumpMicrotasks();
-      expect(await a2.c.increment(5)).toBe(15);
-      a2[Symbol.dispose]();
-    }
-    {
-      using outer = backend.stub.getDeepCounter();
-      let innerCopy = outer.a;
-      let a1 = await outer;
-      let a2 = await innerCopy;
-      a2[Symbol.dispose]();
+
+      // Outer has resolved to `{ box: { inner: <pending pulling import> } }`, while `gate` is
+      // still pending. Pulling `outer.box` copies `box` via `unwrapStubAndDup()` -> `sharePulling()`.
+      backend.clientTransport.sentLog.length = 0;
+      let boxDone = outer.box.then(v => v);
       await pumpMicrotasks();
-      expect(await a1.a.c.increment(7)).toBe(17);
-      a1[Symbol.dispose]();
+      expect(backend.clientTransport.sentLog.filter(m => m.startsWith('["push"'))).toHaveLength(0);
+
+      server.gates.pop()!.resolve(new Counter(10));
+      let r1 = await outerDone;
+      let r2 = await boxDone;
+
+      if (disposeOuterFirst) {
+        r1[Symbol.dispose]();
+        await pumpMicrotasks();
+        expect(await r2.inner.increment(5)).toBe(15);
+        r2[Symbol.dispose]();
+      } else {
+        r2[Symbol.dispose]();
+        await pumpMicrotasks();
+        expect(await r1.box.inner.increment(7)).toBe(17);
+        r1[Symbol.dispose]();
+      }
     }
   });
 
