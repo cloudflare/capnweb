@@ -893,6 +893,8 @@ export class RpcPayload {
     } catch (err) {
       result.dispose();
       throw err;
+    } finally {
+      result.seenStreams = undefined;
     }
     return result;
   }
@@ -933,6 +935,8 @@ export class RpcPayload {
 
   private disposed = false;
   private disposerInstalled = false;
+  // Deduplicates ReadableStreams visited multiple times during a single deepCopy() or disposeImpl().
+  private seenStreams?: Set<ReadableStream>;
 
   // Get the StubHook representing the given RpcTarget found inside this payload.
   public getHookForRpcTarget(target: RpcTarget | Function, parent: object | undefined,
@@ -1218,16 +1222,19 @@ export class RpcPayload {
         // actually want to share the same body. tee()ing the stream would force the runtime to
         // buffer a copy of the whole body which would usually never be read.
         let stream = <ReadableStream>value;
-        let hook: StubHook;
-        if (owner) {
-          if (owner.source === "owned" && owner.disposed) {
-            throw new Error("Can't copy a ReadableStream.");
+        if (!this.seenStreams?.has(stream)) {
+          let hook: StubHook;
+          if (owner) {
+            if (owner.source === "owned" && owner.disposed) {
+              throw new Error("Can't copy a ReadableStream.");
+            }
+            hook = owner.getHookForReadableStream(stream, oldParent, dupStubs);
+          } else {
+            hook = streamImpl.createReadableStreamHook(stream);
           }
-          hook = owner.getHookForReadableStream(stream, oldParent, dupStubs);
-        } else {
-          hook = streamImpl.createReadableStreamHook(stream);
+          this.hooks!.push(hook);
+          (this.seenStreams ??= new Set()).add(stream);
         }
-        this.hooks!.push(hook);
         return stream;
       }
 
@@ -1297,6 +1304,8 @@ export class RpcPayload {
         this.hooks = undefined;
         this.promises = undefined;
         throw err;
+      } finally {
+        this.seenStreams = undefined;
       }
 
       // We now own the value.
@@ -1526,7 +1535,11 @@ export class RpcPayload {
     } else if (this.source === "return") {
       // Value received directly from app as a return value. We take ownership of all stubs, so we
       // must recursively scan it for things to dispose.
-      this.disposeImpl(this.value, undefined);
+      try {
+        this.disposeImpl(this.value, undefined);
+      } finally {
+        this.seenStreams = undefined;
+      }
       if (this.rpcTargets && this.rpcTargets.size > 0) {
         throw new Error("Not all rpcTargets were accounted for in disposeImpl()?");
       }
@@ -1663,6 +1676,10 @@ export class RpcPayload {
 
       case "readable": {
         let stream = <ReadableStream>value;
+        if (this.seenStreams?.has(stream)) {
+          return;
+        }
+        (this.seenStreams ??= new Set()).add(stream);
         let hook = this.rpcTargets?.get(stream);
         if (hook) {
           this.rpcTargets!.delete(stream);
