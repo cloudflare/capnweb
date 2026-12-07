@@ -909,7 +909,10 @@ class RpcSessionImpl implements Importer, Exporter {
     let devaluedCaptures = captures.map(hook => {
       let importId = this.getImport(hook);
       if (importId !== undefined) {
-        importsToDispose.push(hook);
+        // RpcMainHook holds no per-capture refcount and disposing it shuts down the session.
+        if (!(hook instanceof RpcMainHook)) {
+          importsToDispose.push(hook);
+        }
         return ["import", importId];
       } else {
         return ["export", this.exportStub(hook)];
@@ -918,9 +921,12 @@ class RpcSessionImpl implements Importer, Exporter {
 
     let value = ["remap", id, path, devaluedCaptures, instructions];
 
-    this.send(["push", value]);
-    for (let hook of importsToDispose) {
-      hook.dispose();
+    try {
+      this.send(["push", value]);
+    } finally {
+      for (let hook of importsToDispose) {
+        hook.dispose();
+      }
     }
 
     let entry = new ImportTableEntry(this, this.imports.length, false);

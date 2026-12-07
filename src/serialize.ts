@@ -164,7 +164,7 @@ export function swapByteOrder(bytes: Uint8Array, elementSize: number): void {
 export interface Exporter {
   exportStub(hook: StubHook): ExportId;
   exportPromise(hook: StubHook): ExportId;
-  getImport(hook: StubHook): ImportId | undefined;
+  getImport(hook: StubHook, isPromise?: boolean): ImportId | undefined;
 
   // If a serialization error occurs after having exported some capabilities, this will be called
   // to roll back the exports.
@@ -679,7 +679,7 @@ export class Devaluator {
         }
 
         let {hook, pathIfPromise} = unwrapStubAndPath(<RpcStub>value);
-        let importId = this.exporter.getImport(hook);
+        let importId = this.exporter.getImport(hook, pathIfPromise !== undefined);
         if (importId !== undefined) {
           if (pathIfPromise) {
             // It's a promise pointing back to the peer, so we are doing pipelining here.

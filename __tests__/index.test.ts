@@ -2217,11 +2217,16 @@ describe("map() over RPC", () => {
     class Row extends RpcTarget {
       constructor(private n: number) { super(); }
       use(helper: RpcStub<Helper>) { return helper.add(this.n); }
+      useApi(api: RpcStub<Api>) { return api.echo(`row-${this.n}`); }
     }
     class Api extends RpcTarget {
       makeHelper() { return new Helper(); }
+      getUser() { return { name: "alice", helper: new Helper() }; }
+      echo(val: string) { return val; }
+      pair(a: string, b: number) { return `${a}:${b}`; }
       rows() { return [new Row(1), new Row(2)]; }
       nums() { return [3, 4]; }
+      groups() { return [{ label: "g", nums: [3, 4] }]; }
     }
 
     await using harness = new TestHarness(new Api());
@@ -2248,11 +2253,32 @@ describe("map() over RPC", () => {
       expect(await nums.map(n => pendingHelper.add(n))).toStrictEqual([13, 14]);
       expect(await rows.map(row => row.use(pendingHelper.dup()))).toStrictEqual([11, 12]);
       expect(await pendingHelper.ping()).toBe("pong");
+
+      // Passing the bare main stub must NOT shut down the session.
+      expect(await rows.map(row => row.useApi(harness.stub))).toStrictEqual(["row-1", "row-2"]);
+      expect(await harness.stub.echo("alive")).toBe("alive");
+
+      // Capturing an outer RpcPromise (bare or via property path) must NOT dispose the outer promise.
+      using user = harness.stub.getUser();
+      expect(await nums.map(n => harness.stub.pair(user.name, n))).toStrictEqual(["alice:3", "alice:4"]);
+      expect(await nums.map(n => [n, user.name])).toStrictEqual([[3, "alice"], [4, "alice"]]);
+      expect(await rows.map(row => row.use(pendingHelper))).toStrictEqual([11, 12]);
+      expect(await pendingHelper.ping()).toBe("pong");
+      // Nested map referencing both outer MapVariableHook property and outer RpcPromise property.
+      using groups = harness.stub.groups();
+      expect(await groups.map(g => g.nums.map(n => harness.stub.pair(g.label, n))))
+          .toStrictEqual([["g:3", "g:4"]]);
+      expect(await groups.map(g => g.nums.map(n => [g.label, user.name, n])))
+          .toStrictEqual([[["g", "alice", 3], ["g", "alice", 4]]]);
+
+      using resolvedUser = await user;
+      expect(resolvedUser.name).toBe("alice");
+      expect(await resolvedUser.helper.ping()).toBe("pong");
       expect(helperDisposedCount).toBe(0);
     }
 
     await pumpMicrotasks();
-    expect(helperDisposedCount).toBe(2);
+    expect(helperDisposedCount).toBe(3);
   });
 });
 
