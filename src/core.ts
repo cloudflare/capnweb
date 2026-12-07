@@ -688,7 +688,8 @@ export function unwrapStubAndDup(stub: RpcStub): StubHook {
   let {hook, pathIfPromise} = stub[RAW_STUB];
 
   if (pathIfPromise) {
-    return hook.get(pathIfPromise);
+    return (pathIfPromise.length === 0 ? hook.sharePulling() : undefined)
+        ?? hook.get(pathIfPromise);
   } else {
     return hook.dup();
   }
