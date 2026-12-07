@@ -4988,6 +4988,72 @@ describe("ReadableStream over RPC", () => {
       let bodies = await files.map(f => f.body);
       expect(await Promise.all(bodies.map(readAll))).toStrictEqual([["1a", "1b"], ["2a"]]);
     }
+    {
+      // Two-level nested map() through a forwarded broker must not issue redundant pipeline
+      // requests for inner pulling stream promises.
+      using groups = broker.stub.getGroups();
+      let nested = await groups.map(g => g.files.map(f => f.body));
+      expect(await Promise.all(nested[0].map(readAll)))
+          .toStrictEqual([["1a", "1b"], ["2a"]]);
+      await pumpMicrotasks();
+    }
+  });
+
+  it("forwards two-level nested promises ending in a ReadableStream or stub without hanging or premature disposal", async () => {
+    class BoxServer extends RpcTarget {
+      getDeepStream() {
+        let stream = new ReadableStream<string>({
+          start(controller) {
+            controller.enqueue("deep-1");
+            controller.enqueue("deep-2");
+            controller.close();
+          },
+        });
+        return {
+          a: new RpcPromise(Promise.resolve({
+            s: new RpcPromise(Promise.resolve(stream)),
+          })),
+        };
+      }
+      getDeepCounter() {
+        return {
+          a: new RpcPromise(Promise.resolve({
+            c: new RpcPromise(Promise.resolve(new Counter(10))),
+          })),
+        };
+      }
+    }
+
+    await using backend = new TestHarness(new BoxServer());
+    await using broker = new TestHarness(backend.stub.dup());
+
+    // Forwarded two-level nested promise ending in a ReadableStream.
+    {
+      using res = await broker.stub.getDeepStream();
+      expect(await readAll(res.a.s)).toStrictEqual(["deep-1", "deep-2"]);
+    }
+
+    // Shared pulling entry gives independent lifetimes when two holders pull a nested stub.
+    {
+      using outer = backend.stub.getDeepCounter();
+      let innerCopy = outer.a;
+      let a1 = await outer;
+      let a2 = await innerCopy;
+      a1[Symbol.dispose]();
+      await pumpMicrotasks();
+      expect(await a2.c.increment(5)).toBe(15);
+      a2[Symbol.dispose]();
+    }
+    {
+      using outer = backend.stub.getDeepCounter();
+      let innerCopy = outer.a;
+      let a1 = await outer;
+      let a2 = await innerCopy;
+      a2[Symbol.dispose]();
+      await pumpMicrotasks();
+      expect(await a1.a.c.increment(7)).toBe(17);
+      a1[Symbol.dispose]();
+    }
   });
 
   it("can pipeline a ReadableStream between calls queued on a pending RpcPromise", async () => {
@@ -5027,10 +5093,12 @@ describe("ReadableStream over RPC", () => {
         });
       }
     }
+    let relayedStream: ReadableStream<string> | undefined;
     class Gateway extends RpcTarget {
       constructor(private backend: RpcStub<Backend>) { super(); }
       async relay() {
-        return await this.backend.getStream();
+        relayedStream = await this.backend.getStream();
+        return relayedStream;
       }
     }
 
@@ -5040,7 +5108,10 @@ describe("ReadableStream over RPC", () => {
       using _unpulled = gateway.stub.relay();
       await pumpMicrotasks();
     }
-    // Disposing the unpulled gateway call must cancel the relayed stream and release all tables.
+    await pumpMicrotasks();
+    // Disposing the unpulled gateway call must cancel the relayed stream (dropping buffered chunks).
+    expect(relayedStream).toBeDefined();
+    expect(await readAll(relayedStream!)).toStrictEqual([]);
   });
 
   it("handles Response and Request bodies copied off a settled result and rolls back partial copies", async () => {
@@ -5071,7 +5142,7 @@ describe("ReadableStream over RPC", () => {
 
     await using harness = new TestHarness(new FetchProvider());
 
-    // Response off a settled result remains readable after the result is disposed.
+    // Response off a settled result remains readable after the result is disposed, and vice versa.
     let copiedResp: Response;
     {
       using promise = harness.stub.getResponseBox();
@@ -5081,6 +5152,15 @@ describe("ReadableStream over RPC", () => {
     await pumpMicrotasks();
     expect(copiedResp.status).toBe(201);
     expect(await copiedResp.text()).toBe("response body");
+
+    {
+      using promise = harness.stub.getResponseBox();
+      using result = await promise;
+      let copy = await promise.resp;
+      (copy as unknown as Disposable)[Symbol.dispose]();
+      await pumpMicrotasks();
+      expect(await result.resp.text()).toBe("response body");
+    }
 
     // Bodyless Request copies cleanly.
     let supportsRequestBody = new Request("http://example.com/", { method: "POST", body: "x" }).body !== undefined;

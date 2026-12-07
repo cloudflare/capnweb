@@ -193,6 +193,9 @@ class ImportTableEntry {
 
   private activePull?: PromiseWithResolvers<void>;
   public resolution?: StubHook;
+  // True once `sharePulling()` hands out a second promise hook sharing this entry, so each
+  // pulling hook isolates its own resolved payload instead of letting one disposer break another.
+  public shared: boolean = false;
 
   // List of integer indexes into session.onBrokenCallbacks which are callbacks registered on
   // this import. Initialized on first use (so `undefined` is the same as an empty list).
@@ -244,13 +247,17 @@ class ImportTableEntry {
     }
   }
 
-  async awaitResolution(): Promise<RpcPayload> {
+  async awaitResolved(): Promise<StubHook> {
     if (!this.activePull) {
       if (!this.pulling) this.session.sendPull(this.importId);
       this.activePull = Promise.withResolvers<void>();
     }
     await this.activePull.promise;
-    return this.resolution!.pull();
+    return this.resolution!;
+  }
+
+  async awaitResolution(): Promise<RpcPayload> {
+    return (await this.awaitResolved()).pull();
   }
 
   dispose() {
@@ -299,6 +306,7 @@ class ImportTableEntry {
 
 class RpcImportHook extends StubHook {
   public entry?: ImportTableEntry;  // undefined when we're disposed
+  private ownResolution?: StubHook;  // isolated copy when pulled from a shared pulling entry
 
   // `pulling` is true if we already expect that this import is going to be resolved later, and
   // null if this import is not allowed to be pulled (i.e. it's a stub not a promise).
@@ -382,9 +390,23 @@ class RpcImportHook extends StubHook {
 
   sharePulling(): StubHook | undefined {
     if (this.isPromise && this.entry && this.entry.pulling && !this.entry.resolution) {
+      this.entry.shared = true;
       return new RpcImportHook(/*isPromise=*/true, this.entry);
     }
     return undefined;
+  }
+
+  private pullResolved(entry: ImportTableEntry): RpcPayload | Promise<RpcPayload> {
+    if (entry.shared) {
+      if (!this.entry) {
+        throw new Error("RPC was canceled because the RpcPromise was disposed.");
+      }
+      if (!this.ownResolution) {
+        this.ownResolution = entry.resolution!.dup();
+      }
+      return this.ownResolution.pull();
+    }
+    return entry.resolution!.pull();
   }
 
   pull(): RpcPayload | Promise<RpcPayload> {
@@ -395,10 +417,10 @@ class RpcImportHook extends StubHook {
     }
 
     if (entry.resolution) {
-      return entry.resolution.pull();
+      return this.pullResolved(entry);
     }
 
-    return entry.awaitResolution();
+    return entry.awaitResolved().then(() => this.pullResolved(entry));
   }
 
   ignoreUnhandledRejections(): void {
@@ -408,6 +430,10 @@ class RpcImportHook extends StubHook {
   }
 
   dispose(): void {
+    if (this.ownResolution) {
+      this.ownResolution.dispose();
+      this.ownResolution = undefined;
+    }
     let entry = this.entry;
     this.entry = undefined;
     if (entry) {
