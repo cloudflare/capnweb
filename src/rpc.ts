@@ -186,7 +186,7 @@ type ExportTableEntry = {
 class ImportTableEntry {
   // `pulling` is true if the peer will resolve this import without being sent a "pull" message.
   constructor(public session: RpcSessionImpl, public importId: number,
-              private pulling: boolean) {}
+              public readonly pulling: boolean) {}
 
   public localRefcount: number = 0;
   public remoteRefcount: number = 1;
@@ -378,6 +378,13 @@ class RpcImportHook extends StubHook {
 
   dup(): RpcImportHook {
     return new RpcImportHook(false, this.getEntry());
+  }
+
+  sharePulling(): StubHook | undefined {
+    if (this.isPromise && this.entry && this.entry.pulling && !this.entry.resolution) {
+      return new RpcImportHook(/*isPromise=*/true, this.entry);
+    }
+    return undefined;
   }
 
   pull(): RpcPayload | Promise<RpcPayload> {
