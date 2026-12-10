@@ -1,5 +1,12 @@
 # capnweb
 
+## 0.13.2
+
+### Patch Changes
+
+- [#286](https://github.com/cloudflare/capnweb/pull/286) [`cf9c192`](https://github.com/cloudflare/capnweb/commit/cf9c192b36bb9a09ce7bb7adb8919c74582c798c) Thanks [@ndisidore](https://github.com/ndisidore)! - Disposing a remote stub and all its dups now unregisters its `onRpcBroken()` callbacks. To keep
+  listening on a stub received as a call parameter, `.dup()` it.
+
 ## 0.13.1
 
 ### Patch Changes
