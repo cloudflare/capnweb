@@ -386,7 +386,11 @@ export const v = {
     index?: Validator
   ): Validator {
     let label = name ?? "object";
-    let keys = Object.keys(shape);
+    // Check leaf keys (primitives, literals, brands) before nested ones, so a union branch whose
+    // discriminant does not match fails before re-validating a shared recursive subtree.
+    let keys = Object.keys(shape).sort(
+      (a, b) => Number(!isLeaf(shape[a]!)) - Number(!isLeaf(shape[b]!))
+    );
     let fixed = new Set(keys);
     return withShape(
       (value, path) => {
@@ -495,6 +499,12 @@ export const v = {
     );
   },
 };
+
+function isLeaf(validator: Validator): boolean {
+  let shape = shapeOf(validator);
+  if (!shape) return true;
+  return shape.kind === "union" && shape.branches.every((b) => shapeOf(b) === undefined);
+}
 
 function exactBrand(name: string): Validator {
   return (value, path) => {
