@@ -76,13 +76,14 @@ Two amplifiers worth knowing about:
   server-side calls from one client message. Unbounded *recursion* is less dangerous than it looks:
   [the recording is built on the caller's stack](/concepts/map/#nesting-and-recursion), so a runaway
   callback overflows the client first. But a deliberately crafted deep recording is not
-  self-limiting.
+  self-limiting, so the receiver caps how many elements the maps in one incoming message may be
+  applied to (`RpcSessionOptions.limits.maxMapApplications`, 100,000 by default).
 - **Un-awaited calls accumulate.** Every outstanding promise and every stub the peer holds pins an
   entry in your export table, and the object behind it, for the life of the session. A peer that
   never settles or disposes anything grows your memory monotonically.
 
   There is no library setting for this. `RpcSessionOptions.limits` covers message size, nesting
-  depth and bigint digits (not reference counts), so if you need a bound on how much one session
+  depth, bigint digits and map applications (not reference counts), so if you need a bound on how much one session
   can pin, you have to enforce it in your own code. Attaching disposers to the objects you return
   gives you something to count.
 

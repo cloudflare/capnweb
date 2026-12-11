@@ -184,6 +184,52 @@ describe("message size limits", () => {
   });
 });
 
+// A remap over the root whose callback creates an array of `width` numbers and maps over it,
+// nesting `depth` levels of maps over that same (captured) array. No app method is called; the
+// receiver applies the innermost callback width ** depth times. With `keep`, each level returns
+// its inner map's result, so an error from any level reaches the caller.
+function nestedRemap(width: number, depth: number, keep: boolean): string {
+  let result = keep ? ["pipeline", 1] : 0;
+  let level = (d: number): unknown[] =>
+      d === 0 ? [0] : [["remap", -1, [], [["import", -1]], level(d - 1)], result];
+  let array = [Array.from({length: width}, (_, i) => i)];
+  return JSON.stringify(["remap", 0, [], [], [array, ["remap", 1, [], [["import", 1]], level(depth - 1)], keep ? ["pipeline", 2] : 0]]);
+}
+
+async function pullOnce(expr: string, limits?: Partial<RpcLimits>): Promise<string> {
+  let transport = new ScriptedTransport([`["push",${expr}]`, '["pull",1]']);
+  new RpcSession(transport, new EchoTarget(), limits ? { limits } : undefined);
+  for (let i = 0; i < 2000 && transport.sent.length === 0; i++) {
+    await new Promise(r => setTimeout(r, 1));
+  }
+  return transport.sent.join("\n");
+}
+
+describe("map application limits", () => {
+  it("bounds the work of nested maps that discard their results", async () => {
+    // Unbounded, this takes tens of seconds (10 ** 8 applications).
+    let start = Date.now();
+    expect(await pullOnce(nestedRemap(10, 8, false))).toBe('["resolve",1,0]');
+    expect(Date.now() - start).toBeLessThan(5000);
+  });
+
+  it("rejects nested maps that multiply past the limit", async () => {
+    let sent = await pullOnce(nestedRemap(10, 6, true));
+    expect(sent).toMatch(/^\["reject",1,/);
+    expect(sent).toContain("maxMapApplications");
+  });
+
+  it("accepts nested maps under the limit", async () => {
+    let sent = await pullOnce(nestedRemap(10, 4, true));
+    expect(sent).toMatch(/^\["resolve",1,/);
+  });
+
+  it("honors a per-session override of maxMapApplications", async () => {
+    let sent = await pullOnce(nestedRemap(10, 4, true), { maxMapApplications: 100 });
+    expect(sent).toContain("maxMapApplications");
+  });
+});
+
 describe("limits backwards compatibility", () => {
   it("DEFAULT_LIMITS has the documented values", () => {
     expect(DEFAULT_MAX_DEPTH).toBe(256);
@@ -191,6 +237,7 @@ describe("limits backwards compatibility", () => {
       maxBigIntDigits: 16384,
       maxDepth: DEFAULT_MAX_DEPTH,
       maxMessageSize: 32 * 1024 * 1024,
+      maxMapApplications: 100_000,
     });
   });
 

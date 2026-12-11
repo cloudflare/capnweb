@@ -2,7 +2,7 @@
 // Licensed under the MIT license found in the LICENSE.txt file or at:
 //     https://opensource.org/license/mit
 
-import { StubHook, RpcPayload, typeForRpc, RpcStub, RpcPromise, LocatedPromise, PropertyName, mapKeyToPropertyName, RpcTarget, unwrapStubAndPath, streamImpl, PromiseStubHook, PayloadStubHook } from "./core.js";
+import { StubHook, RpcPayload, typeForRpc, RpcStub, RpcPromise, LocatedPromise, PropertyName, mapKeyToPropertyName, RpcTarget, unwrapStubAndPath, streamImpl, PromiseStubHook, PayloadStubHook, MapBudget, mapBudgets } from "./core.js";
 
 export type ImportId = number;
 export type ExportId = number;
@@ -61,6 +61,12 @@ export interface RpcLimits {
   // exposed to untrusted peers should also configure transport/socket-native payload limits where
   // available.
   maxMessageSize: number;
+
+  // Maximum number of elements that map() instructions received in a single message may be
+  // applied to, counted across all nested maps. A map over N elements whose callback maps over M
+  // elements costs N * M applications, so without a cap a small message with a few levels of
+  // nesting (over arrays it can even supply itself) costs exponential CPU time on the receiver.
+  maxMapApplications: number;
 }
 
 export const DEFAULT_MAX_DEPTH = 256;
@@ -69,6 +75,7 @@ export const DEFAULT_LIMITS: RpcLimits = {
   maxBigIntDigits: 16384,
   maxDepth: DEFAULT_MAX_DEPTH,
   maxMessageSize: 32 * 1024 * 1024,
+  maxMapApplications: 100_000,
 };
 
 // =======================================================================================
@@ -783,6 +790,9 @@ export interface Importer {
   // Importer (rather than the Evaluator constructor) so that the per-session options reach the
   // Evaluator without changing how Evaluators are constructed throughout the codebase.
   getLimits(): RpcLimits;
+
+  // Budget shared by map() applications that this importer is already inside of, if any.
+  getMapBudget?(): MapBudget | undefined;
 }
 
 class NullImporter implements Importer {
@@ -1292,6 +1302,8 @@ export class Evaluator {
           });
 
           let instructions = value[4];
+          mapBudgets.set(instructions, this.importer.getMapBudget?.() ??
+              new MapBudget(this.limits.maxMapApplications));
 
           let resultHook = hook.map(path, captures, instructions);
 

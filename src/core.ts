@@ -181,6 +181,25 @@ function mapNotLoaded(): never {
   throw new Error("RPC map() implementation was not loaded.");
 }
 
+// Counts how many elements a peer's map() instructions have been applied to. Nested remaps can
+// multiply the work of a single message (each level runs once per element of the level above), so
+// all applications triggered by one incoming ["remap"] share a single budget. Maps recorded by the
+// local app have no budget.
+export class MapBudget {
+  constructor(private remaining: number) {}
+
+  charge(): void {
+    if (--this.remaining < 0) {
+      throw new RangeError(
+          "map() was applied to more elements than allowed for one message " +
+          "(see RpcLimits.maxMapApplications).");
+    }
+  }
+}
+
+// Budget attached to a peer-supplied instruction list, looked up by applyMap().
+export const mapBudgets = new WeakMap<unknown[], MapBudget>();
+
 // map() is implemented in `map.ts`. We can't import it here because it would create an import
 // cycle, so instead we define two hook functions that map.ts will overwrite when it is imported.
 export let mapImpl: MapImpl = { applyMap: mapNotLoaded, sendMap: mapNotLoaded };
