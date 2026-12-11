@@ -2,7 +2,7 @@
 // Licensed under the MIT license found in the LICENSE.txt file or at:
 //     https://opensource.org/license/mit
 
-import { StubHook, PropertyPath, RpcPayload, RpcStub, RpcPromise, withCallInterceptor, ErrorStubHook, mapImpl, PayloadStubHook, unwrapStubAndPath, unwrapStubNoProperties } from "./core.js";
+import { StubHook, PropertyPath, RpcPayload, RpcStub, RpcPromise, withCallInterceptor, ErrorStubHook, mapImpl, PayloadStubHook, unwrapStubAndPath, unwrapStubNoProperties, MapBudget, mapBudgets } from "./core.js";
 import { Devaluator, Exporter, Importer, ExportId, ImportId, Evaluator, RpcLimits, DEFAULT_LIMITS } from "./serialize.js";
 
 let currentMapBuilder: MapBuilder | undefined;
@@ -242,8 +242,12 @@ class MapVariableHook extends StubHook {
 class MapApplicator implements Importer {
   private variables: StubHook[];
 
-  constructor(private captures: StubHook[], input: StubHook) {
+  constructor(private captures: StubHook[], input: StubHook, private budget?: MapBudget) {
     this.variables = [input];
+  }
+
+  getMapBudget(): MapBudget | undefined {
+    return this.budget;
   }
 
   dispose() {
@@ -312,12 +316,14 @@ class MapApplicator implements Importer {
 }
 
 function applyMapToElement(input: unknown, parent: object | undefined, owner: RpcPayload | null,
-                           captures: StubHook[], instructions: unknown[]): RpcPayload {
+                           captures: StubHook[], instructions: unknown[],
+                           budget: MapBudget | undefined): RpcPayload {
+  budget?.charge();
   // TODO(perf): I wonder if we could use .fromAppParams() instead of .deepCopyFrom()? It
   //   maybe wouldn't correctly handle the case of RpcTargets in the input, so we need a variant
   //   which takes an `owner`, which does add some complexity.
   let inputHook = new PayloadStubHook(RpcPayload.deepCopyFrom(input, parent, owner));
-  let mapper = new MapApplicator(captures, inputHook);
+  let mapper = new MapApplicator(captures, inputHook, budget);
   try {
     return mapper.apply(instructions);
   } finally {
@@ -328,6 +334,7 @@ function applyMapToElement(input: unknown, parent: object | undefined, owner: Rp
 mapImpl.applyMap = (input: unknown, parent: object | undefined, owner: RpcPayload | null,
                     captures: StubHook[], instructions: unknown[]) => {
   try {
+    let budget = mapBudgets.get(instructions);
     let result: RpcPayload;
     if (input instanceof RpcPromise) {
       // The caller is responsible for making sure the input is not a promise, since we can't
@@ -337,7 +344,7 @@ mapImpl.applyMap = (input: unknown, parent: object | undefined, owner: RpcPayloa
       let payloads: RpcPayload[] = [];
       try {
         for (let elem of input) {
-          payloads.push(applyMapToElement(elem, input, owner, captures, instructions));
+          payloads.push(applyMapToElement(elem, input, owner, captures, instructions, budget));
         }
       } catch (err) {
         for (let payload of payloads) {
@@ -350,7 +357,7 @@ mapImpl.applyMap = (input: unknown, parent: object | undefined, owner: RpcPayloa
     } else if (input === null || input === undefined) {
       result = RpcPayload.fromAppReturn(input);
     } else {
-      result = applyMapToElement(input, parent, owner, captures, instructions);
+      result = applyMapToElement(input, parent, owner, captures, instructions, budget);
     }
 
     // TODO(perf): We should probably return a hook that allows pipelining but whose pull() doesn't
