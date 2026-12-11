@@ -444,12 +444,22 @@ type BoxedReadableState = {
   canceled: boolean;
 };
 
+const readableStates = new WeakMap<ReadableStream, BoxedReadableState>();
+
 class ReadableStreamStubHook extends StubHook {
   private state?: BoxedReadableState;  // undefined when disposed
 
-  // Creates a new ReadableStreamStubHook.
-  static create(stream: ReadableStream): ReadableStreamStubHook {
-    return new ReadableStreamStubHook({ refcount: 1, stream, canceled: false });
+  // Creates a new ReadableStreamStubHook. When `share` is true, joins any live refcount already
+  // tracking `stream` (used when copying out of an owned payload).
+  static create(stream: ReadableStream, share = false): ReadableStreamStubHook {
+    let state = share ? readableStates.get(stream) : undefined;
+    if (state && state.refcount > 0) {
+      ++state.refcount;
+    } else {
+      state = { refcount: 1, stream, canceled: false };
+      readableStates.set(stream, state);
+    }
+    return new ReadableStreamStubHook(state);
   }
 
   private constructor(state: BoxedReadableState, dupFrom?: ReadableStreamStubHook) {
