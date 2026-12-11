@@ -2,7 +2,7 @@
 // Licensed under the MIT license found in the LICENSE.txt file or at:
 //     https://opensource.org/license/mit
 
-import { StubHook, RpcPayload, RpcStub, PropertyPath, PayloadStubHook, ErrorStubHook, RpcTarget, unwrapStubAndPath, streamImpl } from "./core.js";
+import { StubHook, RpcPayload, RpcStub, PropertyPath, PayloadStubHook, PromiseStubHook, ErrorStubHook, RpcTarget, unwrapStubAndPath, streamImpl } from "./core.js";
 import { Devaluator, Evaluator, ExportId, ImportId, Exporter, Importer, serialize, EncodingLevel, RpcLimits, DEFAULT_LIMITS } from "./serialize.js";
 
 /**
@@ -683,6 +683,12 @@ class RpcSessionImpl implements Importer, Exporter {
   }
 
   getImport(hook: StubHook): ImportId | undefined {
+    while (hook instanceof PromiseStubHook) {
+      let resolved = hook.getSettledHook();
+      if (!resolved) return undefined;
+      hook = resolved;
+    }
+
     // A settled entry has already released its import (resolve() calls sendRelease()), so its
     // importId no longer names anything on the peer. Fall through to exporting the resolution,
     // the way dispose(), abort() and onBroken() all branch on `resolution`.
@@ -918,9 +924,14 @@ class RpcSessionImpl implements Importer, Exporter {
     // always deferred to a microtask, so abortReason cannot become set partway through this loop.
     // (Don't add a dispose() rollback here: exportStub() stores the hook itself, not a dup, in
     // the export table, so disposing exported captures would corrupt the table.)
+    let importsToDispose: StubHook[] = [];
     let devaluedCaptures = captures.map(hook => {
       let importId = this.getImport(hook);
       if (importId !== undefined) {
+        // RpcMainHook holds no per-capture refcount and disposing it shuts down the session.
+        if (!(hook instanceof RpcMainHook)) {
+          importsToDispose.push(hook);
+        }
         return ["import", importId];
       } else {
         return ["export", this.exportStub(hook)];
@@ -929,7 +940,13 @@ class RpcSessionImpl implements Importer, Exporter {
 
     let value = ["remap", id, path, devaluedCaptures, instructions];
 
-    this.send(["push", value]);
+    try {
+      this.send(["push", value]);
+    } finally {
+      for (let hook of importsToDispose) {
+        hook.dispose();
+      }
+    }
 
     let entry = new ImportTableEntry(this, this.imports.length, false);
     this.imports.push(entry);
