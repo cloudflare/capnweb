@@ -9,6 +9,7 @@ import { RpcSession, RpcSessionOptions } from "./rpc.js";
 
 /** Close-frame reason max UTF-8 bytes: 125 payload - 2-byte status (RFC 6455 section 5.5). */
 export const MAX_CLOSE_REASON_BYTES = 125 - 2;
+const utf8Encoder = new TextEncoder();
 
 export function newWebSocketRpcSession(
     webSocket: WebSocket | string, localMain?: any, options?: RpcSessionOptions): RpcStub {
@@ -128,7 +129,7 @@ export class WebSocketTransport<T extends string | ArrayBuffer = string> {
       message = `${reason}`;
     }
     // `stream: true` drops a trailing partial code point rather than emitting a replacement char.
-    let reasonBytes = new TextEncoder().encode(message);
+    let reasonBytes = utf8Encoder.encode(message);
     if (reasonBytes.length > MAX_CLOSE_REASON_BYTES) {
       message = new TextDecoder().decode(reasonBytes.subarray(0, MAX_CLOSE_REASON_BYTES), { stream: true });
     }
