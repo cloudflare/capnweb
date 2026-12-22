@@ -218,6 +218,21 @@ const ERROR_TYPES: Record<string, any> = {
   // TODO: DOMError? Others?
 };
 
+// True for the values which make up most of a message and which both the Devaluator and the
+// Evaluator pass through as they are, at every encoding level. Object and array members are
+// tested with this before recursing: skipping the call is a large part of the cost of a leaf.
+function isJsonLeaf(value: unknown): boolean {
+  switch (typeof value) {
+    case "string":
+    case "boolean":
+      return true;
+    case "number":
+      return Number.isFinite(value);
+    default:
+      return value === null;
+  }
+}
+
 // Converts fully-hydrated messages into object trees that are JSON-serializable for sending over
 // the wire. This is used to implement serialization -- but it doesn't take the last step of
 // actually converting to a string. (The name is meant to be the opposite of "Evaluator", which
@@ -302,8 +317,11 @@ export class Devaluator {
       case "object": {
         let object = <Record<string, unknown>>value;
         let result: Record<string, unknown> = {};
+        let recurseAll = depth + 1 >= DEFAULT_MAX_DEPTH;
         for (let key in object) {
-          result[key] = this.devaluateImpl(object[key], object, depth + 1);
+          let child = object[key];
+          result[key] = recurseAll || !isJsonLeaf(child)
+              ? this.devaluateImpl(child, object, depth + 1) : child;
         }
         return result;
       }
@@ -312,8 +330,11 @@ export class Devaluator {
         let array = <Array<unknown>>value;
         let len = array.length;
         let result = new Array(len);
+        let recurseAll = depth + 1 >= DEFAULT_MAX_DEPTH;
         for (let i = 0; i < len; i++) {
-          result[i] = this.devaluateImpl(array[i], array, depth + 1);
+          let child = array[i];
+          result[i] = recurseAll || !isJsonLeaf(child)
+              ? this.devaluateImpl(child, array, depth + 1) : child;
         }
         // Wrap literal arrays in an outer one-element array, to "escape" them.
         return [result];
@@ -891,8 +912,12 @@ export class Evaluator {
       if (value.length == 1 && value[0] instanceof Array) {
         // Escaped array. Evaluate the contents.
         let result = value[0];
+        let recurseAll = depth + 1 >= maxDepth;
         for (let i = 0; i < result.length; i++) {
-          result[i] = this.evaluateImpl(result[i], result, i, depth + 1);
+          let child = result[i];
+          if (recurseAll || !isJsonLeaf(child)) {
+            result[i] = this.evaluateImpl(child, result, i, depth + 1);
+          }
         }
         return result;
       } else switch (value[0]) {
@@ -1352,7 +1377,9 @@ export class Evaluator {
       throw new TypeError(`unknown special value: ${JSON.stringify(value)}`);
     } else if (value instanceof Object) {
       let result = <Record<string, unknown>>value;
+      let recurseAll = depth + 1 >= maxDepth;
       for (let key in result) {
+        let child = result[key];
         if (key in Object.prototype || key === "toJSON") {
           // Out of an abundance of caution, we will ignore properties that override properties
           // of Object.prototype. It's especially important that we don't allow `__proto__` as it
@@ -1364,10 +1391,10 @@ export class Evaluator {
           // snooping on JSON calls.
           //
           // We do still evaluate the inner value so that we can properly release any stubs.
-          this.evaluateImpl(result[key], result, key, depth + 1);
+          this.evaluateImpl(child, result, key, depth + 1);
           delete result[key];
-        } else {
-          result[key] = this.evaluateImpl(result[key], result, key, depth + 1);
+        } else if (recurseAll || !isJsonLeaf(child)) {
+          result[key] = this.evaluateImpl(child, result, key, depth + 1);
         }
       }
       return result;
