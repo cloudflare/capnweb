@@ -196,6 +196,13 @@ describe("simple serialization", () => {
     expect(explicitlyTyped).toStrictEqual(bytes);
   })
 
+  it("strips base64 padding of every length", () => {
+    expect(serialize(new Uint8Array([104]))).toBe('["bytes","aA"]');
+    expect(serialize(new Uint8Array([104, 105]))).toBe('["bytes","aGk"]');
+    expect(serialize(new Uint8Array([104, 105, 33]))).toBe('["bytes","aGkh"]');
+    expect(serialize(new Uint8Array(0))).toBe('["bytes",""]');
+  })
+
   it("can serialize Node.js Buffer as bytes", () => {
     if (typeof Buffer === "undefined") return; // skip in browsers
     let buf = Buffer.from("hello!");
