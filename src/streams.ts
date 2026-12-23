@@ -449,16 +449,15 @@ const readableStates = new WeakMap<ReadableStream, BoxedReadableState>();
 class ReadableStreamStubHook extends StubHook {
   private state?: BoxedReadableState;  // undefined when disposed
 
-  // Creates a new ReadableStreamStubHook. When `share` is true, joins any live refcount already
-  // tracking `stream` (used when copying out of an owned payload).
+  // Creates a new ReadableStreamStubHook. `share` joins the refcount of the hook which already owns
+  // `stream`, for copying it out of an owned payload.
   static create(stream: ReadableStream, share = false): ReadableStreamStubHook {
-    let state = share ? readableStates.get(stream) : undefined;
-    if (state && state.refcount > 0) {
-      ++state.refcount;
-    } else {
-      state = { refcount: 1, stream, canceled: false };
-      readableStates.set(stream, state);
+    let state = share ? readableStates.get(stream) : { refcount: 0, stream, canceled: false };
+    if (!state || (share && state.refcount === 0)) {
+      throw new Error("Can't copy a ReadableStream.");
     }
+    ++state.refcount;
+    readableStates.set(stream, state);
     return new ReadableStreamStubHook(state);
   }
 
@@ -506,7 +505,8 @@ class ReadableStreamStubHook extends StubHook {
     let state = this.state;
     this.state = undefined;
     if (state) {
-      if (--state.refcount === 0) {
+      // If another payload has since taken ownership of the stream, it's up to that one to cancel it.
+      if (--state.refcount === 0 && readableStates.get(state.stream) === state) {
         if (!state.canceled) {
           state.canceled = true;
 

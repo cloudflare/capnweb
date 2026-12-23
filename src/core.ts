@@ -305,13 +305,6 @@ export abstract class StubHook {
   // `get([])` to get a promise for a cloned payload).
   abstract dup(): StubHook;
 
-  // If this hook represents a remote promise that the peer is already pushing a resolution for
-  // (so no "pull" is needed) and has not yet settled, returns a new promise hook sharing the
-  // same resolution.
-  sharePulling(): StubHook | undefined {
-    return undefined;
-  }
-
   // Requests resolution of a StubHook that represents a promise, and eventually produces the
   // payload.
   //
@@ -688,8 +681,7 @@ export function unwrapStubAndDup(stub: RpcStub): StubHook {
   let {hook, pathIfPromise} = stub[RAW_STUB];
 
   if (pathIfPromise) {
-    return (pathIfPromise.length === 0 ? hook.sharePulling() : undefined)
-        ?? hook.get(pathIfPromise);
+    return hook.get(pathIfPromise);
   } else {
     return hook.dup();
   }
@@ -753,6 +745,10 @@ export function mapKeyToPropertyName(key: unknown): PropertyName {
 }
 
 export type LocatedPromise = {parent: object, property: PropertyName, promise: RpcPromise};
+
+// The payloads that have delivered each ReadableStream to the app. Reading a stream off a settled
+// result twice delivers the same object from two payloads, and its disposer must release both.
+const streamPayloads = new WeakMap<object, Set<RpcPayload>>();
 
 // Represents the params to an RPC call, or the resolution of an RPC promise, as it passes
 // through the system.
@@ -894,8 +890,6 @@ export class RpcPayload {
     } catch (err) {
       result.dispose();
       throw err;
-    } finally {
-      result.seenStreams = undefined;
     }
     return result;
   }
@@ -933,11 +927,6 @@ export class RpcPayload {
   //
   // This is initialized on first use.
   private rpcTargets?: Map<RpcTarget | Function | WritableStream | ReadableStream, StubHook>;
-
-  private disposed = false;
-  private disposerInstalled = false;
-  // Deduplicates ReadableStreams visited multiple times during a single deepCopy() or disposeImpl().
-  private seenStreams?: Set<ReadableStream>;
 
   // Get the StubHook representing the given RpcTarget found inside this payload.
   public getHookForRpcTarget(target: RpcTarget | Function, parent: object | undefined,
@@ -1065,9 +1054,9 @@ export class RpcPayload {
         }
       }
     } else {
-      // "owned": share the live refcount for this stream when copying or forwarding out of an
-      // owned payload so disposing one holder does not cancel the stream for another.
-      return streamImpl.createReadableStreamHook(stream, /*share=*/true);
+      // "owned" and being serialized, e.g. a forwarded call or result. The pipe locks the stream
+      // at once, so the payload's own hook can no longer cancel it: create one, as for params.
+      return streamImpl.createReadableStreamHook(stream);
     }
   }
 
@@ -1223,19 +1212,16 @@ export class RpcPayload {
         // actually want to share the same body. tee()ing the stream would force the runtime to
         // buffer a copy of the whole body which would usually never be read.
         let stream = <ReadableStream>value;
-        if (!this.seenStreams?.has(stream)) {
-          let hook: StubHook;
-          if (owner) {
-            if (owner.source === "owned" && owner.disposed) {
-              throw new Error("Can't copy a ReadableStream.");
-            }
-            hook = owner.getHookForReadableStream(stream, oldParent, dupStubs);
-          } else {
-            hook = streamImpl.createReadableStreamHook(stream);
-          }
-          this.hooks!.push(hook);
-          (this.seenStreams ??= new Set()).add(stream);
+        let hook: StubHook;
+        if (owner?.source === "owned") {
+          // The copy and `owner` share the stream, so it is only cancelled once both are disposed.
+          hook = streamImpl.createReadableStreamHook(stream, /*share=*/true);
+        } else if (owner) {
+          hook = owner.getHookForReadableStream(stream, oldParent, dupStubs);
+        } else {
+          hook = streamImpl.createReadableStreamHook(stream);
         }
+        this.hooks!.push(hook);
         return stream;
       }
 
@@ -1305,8 +1291,6 @@ export class RpcPayload {
         this.hooks = undefined;
         this.promises = undefined;
         throw err;
-      } finally {
-        this.seenStreams = undefined;
       }
 
       // We now own the value.
@@ -1479,8 +1463,13 @@ export class RpcPayload {
 
       // Add disposer to result.
       if (result instanceof Object) {
-        if (!(Symbol.dispose in result)) {
-          this.disposerInstalled = true;
+        let payloads = streamPayloads.get(result);
+        if (payloads) {
+          payloads.add(this);
+        } else if (!(Symbol.dispose in result)) {
+          if (result instanceof ReadableStream) {
+            payloads = new Set([this]);
+          }
           // We want the disposer to be non-enumerable as otherwise it gets in the way of things
           // like unit tests trying to deep-compare the result to an object.
           Object.defineProperty(result, Symbol.dispose, {
@@ -1491,31 +1480,13 @@ export class RpcPayload {
             //   I cannot reproduce this problem in Chrome 140.0.7339.127 nor in Node or workerd,
             //   so maybe it was a short-lived V8 bug or something. To be safe, though, we use
             //   `() => this.dispose()`, which seems to always work.
-            value: () => this.dispose(),
+            value: () => payloads ? payloads.forEach(p => p.dispose()) : this.dispose(),
             writable: true,
             enumerable: false,
             configurable: true,
           });
-        } else if (result instanceof ReadableStream && !this.disposerInstalled) {
-          // A ReadableStream copied out of an owned payload shares the same JS object across
-          // payloads (e.g. `await p.stream` twice). Chain disposers so disposing the stream
-          // releases every payload that delivered it, unless the property is non-configurable.
-          let desc = Object.getOwnPropertyDescriptor(result, Symbol.dispose);
-          if (!desc || desc.configurable) {
-            this.disposerInstalled = true;
-            let prev = (<Disposable><unknown>result)[Symbol.dispose];
-            Object.defineProperty(result, Symbol.dispose, {
-              value: () => {
-                try {
-                  if (typeof prev === "function") prev.call(result);
-                } finally {
-                  this.dispose();
-                }
-              },
-              writable: true,
-              enumerable: false,
-              configurable: true,
-            });
+          if (payloads) {
+            streamPayloads.set(result, payloads);
           }
         }
       }
@@ -1536,11 +1507,7 @@ export class RpcPayload {
     } else if (this.source === "return") {
       // Value received directly from app as a return value. We take ownership of all stubs, so we
       // must recursively scan it for things to dispose.
-      try {
-        this.disposeImpl(this.value, undefined);
-      } finally {
-        this.seenStreams = undefined;
-      }
+      this.disposeImpl(this.value, undefined);
       if (this.rpcTargets && this.rpcTargets.size > 0) {
         throw new Error("Not all rpcTargets were accounted for in disposeImpl()?");
       }
@@ -1549,7 +1516,6 @@ export class RpcPayload {
     }
 
     // Make dispose() idempotent.
-    this.disposed = true;
     this.source = "owned";
     this.hooks = [];
     this.promises = [];
@@ -1677,10 +1643,6 @@ export class RpcPayload {
 
       case "readable": {
         let stream = <ReadableStream>value;
-        if (this.seenStreams?.has(stream)) {
-          return;
-        }
-        (this.seenStreams ??= new Set()).add(stream);
         let hook = this.rpcTargets?.get(stream);
         if (hook) {
           this.rpcTargets!.delete(stream);

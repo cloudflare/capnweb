@@ -197,9 +197,6 @@ class ImportTableEntry {
 
   private activePull?: PromiseWithResolvers<void>;
   public resolution?: StubHook;
-  // True once `sharePulling()` hands out a second promise hook sharing this entry, so each
-  // pulling hook isolates its own resolved payload instead of letting one disposer break another.
-  public shared: boolean = false;
 
   // List of registrations in session.onBrokenCallbacks which are callbacks registered on this
   // import. Initialized on first use (so `undefined` is the same as an empty list).
@@ -254,17 +251,25 @@ class ImportTableEntry {
     }
   }
 
-  async awaitResolved(): Promise<StubHook> {
+  // Waits for the resolution, then pulls it through `hook` if given.
+  async awaitResolution(hook?: RpcImportHook): Promise<RpcPayload> {
     if (!this.activePull) {
       if (!this.pulling) this.session.sendPull(this.importId);
       this.activePull = Promise.withResolvers<void>();
     }
     await this.activePull.promise;
-    return this.resolution!;
+    return (hook ?? this.resolution!).pull();
   }
 
-  async awaitResolution(): Promise<RpcPayload> {
-    return (await this.awaitResolved()).pull();
+  // Trades one hook's reference to this shared entry for an entry of its own, holding a copy of the
+  // resolution. Uses get() rather than dup() so that a value that can't be copied becomes an error
+  // for this hook alone.
+  detach(): ImportTableEntry {
+    let own = new ImportTableEntry(this.session, this.importId, this.pulling);
+    own.resolution = this.resolution!.get([]);
+    own.localRefcount = 1;
+    --this.localRefcount;
+    return own;
   }
 
   dispose() {
@@ -321,7 +326,6 @@ class ImportTableEntry {
 
 class RpcImportHook extends StubHook {
   public entry?: ImportTableEntry;  // undefined when we're disposed
-  private ownResolution?: StubHook;  // isolated copy when pulled from a shared pulling entry
 
   // `pulling` is true if we already expect that this import is going to be resolved later, and
   // null if this import is not allowed to be pulled (i.e. it's a stub not a promise).
@@ -394,6 +398,10 @@ class RpcImportHook extends StubHook {
     let entry = this.getEntry();
     if (entry.resolution) {
       return entry.resolution.get(path);
+    } else if (path.length === 0 && entry.pulling) {
+      // The peer is already sending this resolution. Asking for it again would make it send any
+      // stream inside a second time, so share the one that's coming.
+      return new RpcImportHook(/*isPromise=*/true, entry);
     } else {
       return entry.session.sendCall(entry.importId, path);
     }
@@ -403,27 +411,6 @@ class RpcImportHook extends StubHook {
     return new RpcImportHook(false, this.getEntry());
   }
 
-  sharePulling(): StubHook | undefined {
-    if (this.isPromise && this.entry && this.entry.pulling && !this.entry.resolution) {
-      this.entry.shared = true;
-      return new RpcImportHook(/*isPromise=*/true, this.entry);
-    }
-    return undefined;
-  }
-
-  private pullResolved(entry: ImportTableEntry): RpcPayload | Promise<RpcPayload> {
-    if (entry.shared) {
-      if (!this.entry) {
-        throw new Error("RPC was canceled because the RpcPromise was disposed.");
-      }
-      if (!this.ownResolution) {
-        this.ownResolution = entry.resolution!.dup();
-      }
-      return this.ownResolution.pull();
-    }
-    return entry.resolution!.pull();
-  }
-
   pull(): RpcPayload | Promise<RpcPayload> {
     let entry = this.getEntry();
 
@@ -431,11 +418,16 @@ class RpcImportHook extends StubHook {
       throw new Error("Can't pull this hook because it's not a promise hook.");
     }
 
-    if (entry.resolution) {
-      return this.pullResolved(entry);
+    if (!entry.resolution) {
+      return entry.awaitResolution(this);
     }
 
-    return entry.awaitResolved().then(() => this.pullResolved(entry));
+    if (entry.pulling && entry.localRefcount > 1) {
+      // The app disposes the payload we return, which must not affect the other hooks.
+      entry = this.entry = entry.detach();
+    }
+
+    return entry.resolution!.pull();
   }
 
   ignoreUnhandledRejections(): void {
@@ -445,10 +437,6 @@ class RpcImportHook extends StubHook {
   }
 
   dispose(): void {
-    if (this.ownResolution) {
-      this.ownResolution.dispose();
-      this.ownResolution = undefined;
-    }
     let entry = this.entry;
     this.entry = undefined;
     if (entry) {

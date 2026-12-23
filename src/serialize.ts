@@ -694,18 +694,12 @@ export class Devaluator {
         }
 
         if (pathIfPromise) {
-          hook = (pathIfPromise.length === 0 ? hook.sharePulling() : undefined)
-              ?? hook.get(pathIfPromise);
+          hook = hook.get(pathIfPromise);
         } else {
           hook = hook.dup();
         }
 
-        try {
-          return this.devaluateHook(pathIfPromise ? "promise" : "export", hook);
-        } catch (err) {
-          hook.dispose();
-          throw err;
-        }
+        return this.devaluateHook(pathIfPromise ? "promise" : "export", hook);
       }
 
       case "function":
