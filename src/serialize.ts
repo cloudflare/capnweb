@@ -171,9 +171,10 @@ export interface Exporter {
   unexport(ids: Array<ExportId>): void;
 
   // Creates a pipe by sending a ["pipe"] message, then starts pumping the given ReadableStream
-  // into the pipe's writable end. Returns the import ID assigned to the pipe. `hook` should be
-  // disposed when the pipe finishes.
-  createPipe(readable: ReadableStream, hook: StubHook): ImportId;
+  // into the pipe's writable end. Returns the import ID assigned to the pipe. `getHook` returns the
+  // hook to dispose when the pipe finishes. It takes ownership of the stream, so it must not be
+  // called if the pipe is refused.
+  createPipe(readable: ReadableStream, getHook: () => StubHook): ImportId;
 
   onSendError(error: Error): Error | void;
 }
@@ -512,8 +513,8 @@ export class Devaluator {
           // source.getHookForReadableStream(), adding a hook on the payload which isn't actually
           // reachable by walking the payload, which will cause trouble later. So we have to
           // inline it a bit here...
-          let hook = streamImpl.createReadableStreamHook(readable);
-          let importId = this.exporter.createPipe(readable, hook);
+          let importId = this.exporter.createPipe(
+              readable, () => streamImpl.createReadableStreamHook(readable));
           init.body = ["readable", importId];
           init.duplex = (<any>req).duplex || "half";
         }
@@ -589,8 +590,8 @@ export class Devaluator {
         let blob = value as Blob;
 
         let readable = blob.stream();
-        let hook = streamImpl.createReadableStreamHook(readable);
-        let importId = this.exporter.createPipe(readable, hook);
+        let importId = this.exporter.createPipe(
+            readable, () => streamImpl.createReadableStreamHook(readable));
         return ["blob", blob.type, ["readable", importId]];
       }
 
@@ -735,11 +736,12 @@ export class Devaluator {
           throw new Error("Can't serialize ReadableStream in this context.");
         }
 
+        let source = this.source;
         let ws = <ReadableStream>value;
-        let hook = this.source.getHookForReadableStream(ws, parent);
 
         // Create a pipe and start pumping the ReadableStream into it.
-        let importId = this.exporter.createPipe(ws, hook);
+        let importId = this.exporter.createPipe(
+            ws, () => source.getHookForReadableStream(ws, parent));
 
         return ["readable", importId];
       }

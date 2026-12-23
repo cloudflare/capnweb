@@ -311,6 +311,7 @@ class ImportTableEntry {
 
 class RpcImportHook extends StubHook {
   public entry?: ImportTableEntry;  // undefined when we're disposed
+  private canceled?: PromiseWithResolvers<never>;  // rejected if disposed while others share `entry`
 
   // `pulling` is true if we already expect that this import is going to be resolved later, and
   // null if this import is not allowed to be pulled (i.e. it's a stub not a promise).
@@ -404,7 +405,12 @@ class RpcImportHook extends StubHook {
     }
 
     if (!entry.resolution) {
-      return entry.awaitResolution(this);
+      let resolution = entry.awaitResolution(this);
+      if (!entry.pulling) return resolution;
+
+      // Other hooks may share this entry, in which case disposing this one won't abort it.
+      this.canceled ??= Promise.withResolvers<never>();
+      return Promise.race([resolution, this.canceled.promise]);
     }
 
     if (entry.pulling && entry.localRefcount > 1) {
@@ -427,6 +433,9 @@ class RpcImportHook extends StubHook {
     if (entry) {
       if (--entry.localRefcount === 0) {
         entry.dispose();
+      } else {
+        this.canceled?.reject(
+            new Error("RPC was canceled because the RpcPromise was disposed."));
       }
     }
   }
@@ -746,8 +755,9 @@ class RpcSessionImpl implements Importer, Exporter {
     return this.limits;
   }
 
-  createPipe(readable: ReadableStream, readableHook: StubHook): ImportId {
+  createPipe(readable: ReadableStream, getHook: () => StubHook): ImportId {
     if (this.abortReason) throw this.abortReason;
+    let readableHook = getHook();
 
     this.send(["pipe"]);
 

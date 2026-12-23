@@ -888,7 +888,9 @@ export class RpcPayload {
     try {
       result.value = result.deepCopy(value, oldParent, "value", result, /*dupStubs=*/true, owner);
     } catch (err) {
-      result.dispose();
+      // Without an owner, `value` belongs to the app (e.g. it came from a getter), and disposing the
+      // copy would cancel the app's own streams.
+      if (owner) result.dispose();
       throw err;
     }
     return result;
