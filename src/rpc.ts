@@ -405,13 +405,13 @@ class RpcImportHook extends StubHook {
     }
 
     if (!entry.resolution) {
-      let resolution = entry.awaitResolution(this);
-      if (!entry.pulling) return resolution;
+      if (!entry.pulling) return entry.awaitResolution();
 
       // Other hooks may share this entry, in which case disposing this one won't abort it.
       this.canceled ??= Promise.withResolvers<never>();
-      return Promise.race([resolution, this.canceled.promise]);
+      return Promise.race([entry.awaitResolution(this), this.canceled.promise]);
     }
+    this.canceled = undefined;  // it would keep every finished await alive
 
     if (entry.pulling && entry.localRefcount > 1) {
       // The app disposes the payload we return, which must not affect the other hooks.

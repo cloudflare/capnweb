@@ -4833,13 +4833,12 @@ describe("ReadableStream over RPC", () => {
       expect(await readAll(s1)).toStrictEqual([]);
     }
 
-    // Repeatedly awaiting the same stream promise does not chain extra disposers or leak.
+    // Repeatedly awaiting the same stream promise does not chain disposers until they overflow.
     {
       using promise = harness.stub.getStream();
       let first = await promise;
-      for (let i = 0; i < 5; i++) {
-        expect(await promise).toBe(first);
-      }
+      for (let i = 0; i < 20_000; i++) await promise;
+      expect(await promise).toBe(first);
       (first as unknown as Disposable)[Symbol.dispose]();
       await pumpMicrotasks();
       expect(await readAll(first)).toStrictEqual([]);
@@ -5253,6 +5252,26 @@ describe("ReadableStream over RPC", () => {
     await expect(() => whole).rejects.toThrow("RPC was canceled because the RpcPromise was disposed");
     gate.resolve("late");
     expect(await inner).toBe("late");
+  });
+
+  it("resolves a pending await of a call that was disposed while a queued map() uses it", async () => {
+    let boxGate = Promise.withResolvers<{name: string}>();
+    class Server extends RpcTarget {
+      getBox() { return boxGate.promise; }
+    }
+
+    await using harness = new TestHarness(new Server());
+    let numsGate = Promise.withResolvers<number[]>();
+    using nums = new RpcPromise(numsGate.promise);
+    let box = harness.stub.getBox();
+    let whole = box.then(v => v);
+    let mapped = nums.map(n => [n, box.name]).then(v => v);
+
+    box[Symbol.dispose]();
+    boxGate.resolve({ name: "hello" });
+    expect(await whole).toStrictEqual({ name: "hello" });
+    numsGate.resolve([1]);
+    expect(await mapped).toStrictEqual([[1, "hello"]]);
   });
 
   it("keeps a dup() of a pending call usable after the call's own result is disposed", async () => {
