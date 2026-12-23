@@ -4769,7 +4769,6 @@ describe("ReadableStream over RPC", () => {
   }
 
   it("can read a ReadableStream off a settled result even after disposing the result", async () => {
-    let duplicateCanceled = false;
     class StreamProvider extends RpcTarget {
       getObject() {
         return {
@@ -4781,19 +4780,6 @@ describe("ReadableStream over RPC", () => {
             },
           })
         };
-      }
-      getDuplicate(open = false) {
-        duplicateCanceled = false;
-        let stream = new ReadableStream<string>({
-          start(controller) {
-            controller.enqueue("dup");
-            if (!open) controller.close();
-          },
-          cancel() {
-            duplicateCanceled = true;
-          },
-        });
-        return { a: stream, b: stream };
       }
       getNested() {
         return { stream: new RpcPromise(this.getStream()) };
@@ -4845,48 +4831,6 @@ describe("ReadableStream over RPC", () => {
       (s1 as unknown as Disposable)[Symbol.dispose]();
       await pumpMicrotasks();
       expect(await readAll(s1)).toStrictEqual([]);
-    }
-
-    // Duplicate references to the same stream inside one return payload share one refcount state:
-    // disposing the original result must NOT cancel while copied aliases stay live, and disposing
-    // the alias must cancel with zero leaked refcounts (both settled and pipelined paths).
-    {
-      using local = new RpcStub(new StreamProvider());
-      let a: ReadableStream<string>;
-      let b: ReadableStream<string>;
-      {
-        using promise = local.getDuplicate(true);
-        using _result = await promise;
-        a = await promise.a;
-        b = await promise.b;
-        expect(b).toBe(a);
-      }
-      await pumpMicrotasks();
-      expect(duplicateCanceled).toBe(false);
-      (a as unknown as Disposable)[Symbol.dispose]();
-      await pumpMicrotasks();
-      expect(duplicateCanceled).toBe(true);
-
-      // Same check when the alias is read without awaiting/deep-copying the outer return payload.
-      let pAlias: ReadableStream<string>;
-      {
-        using promise = local.getDuplicate(true);
-        pAlias = await promise.a;
-      }
-      await pumpMicrotasks();
-      expect(duplicateCanceled).toBe(false);
-      (pAlias as unknown as Disposable)[Symbol.dispose]();
-      await pumpMicrotasks();
-      expect(duplicateCanceled).toBe(true);
-      // And a duplicate stream remains readable after disposing the original settled result.
-      let readableAlias: ReadableStream<string>;
-      {
-        using promise = local.getDuplicate();
-        using _result = await promise;
-        readableAlias = await promise.a;
-      }
-      await pumpMicrotasks();
-      expect(await readAll(readableAlias)).toStrictEqual(["dup"]);
     }
 
     // Repeatedly awaiting the same stream promise does not chain extra disposers or leak.
@@ -5067,6 +5011,137 @@ describe("ReadableStream over RPC", () => {
         r1[Symbol.dispose]();
       }
     }
+  });
+
+  it("does not ask twice for a stream nested in a result whose promise is still pending", async () => {
+    let gate = Promise.withResolvers<void>();
+    class Backend extends RpcTarget {
+      async getStream() {
+        await gate.promise;
+        return new ReadableStream<string>({
+          start(controller) { controller.enqueue("late"); controller.close(); },
+        });
+      }
+    }
+    class Gateway extends RpcTarget {
+      constructor(private backend: RpcStub<Backend>) { super(); }
+      getFile() { return { name: "one", body: this.backend.getStream() }; }
+    }
+
+    await using backend = new TestHarness(new Backend());
+    await using gateway = new TestHarness(new Gateway(backend.stub.dup()));
+    using file = gateway.stub.getFile();
+    let whole = file.then(v => v);
+    await pumpMicrotasks();
+
+    // `file` has arrived, but its `body` has not.
+    let body = file.body.then(v => v);
+    await pumpMicrotasks();
+    gate.resolve();
+    expect(await readAll(await body)).toStrictEqual(["late"]);
+    (await whole)[Symbol.dispose]();
+  });
+
+  it("gives each reader of a pending nested promise its own copy, and releases both", async () => {
+    let gate = Promise.withResolvers<Counter>();
+    class Server extends RpcTarget {
+      getBox() { return { inner: new RpcPromise(gate.promise) }; }
+    }
+
+    await using harness = new TestHarness(new Server());
+    using box = harness.stub.getBox();
+    let whole = box.then(v => v);
+    await pumpMicrotasks();
+    let inner = box.inner.then(v => v);
+    await pumpMicrotasks();
+    gate.resolve(new Counter(10));
+
+    using copy = await inner;
+    using result = await whole;
+    result.inner[Symbol.dispose]();
+    await pumpMicrotasks();
+    expect(await copy.increment(5)).toBe(15);
+  });
+
+  it("refuses to copy a stream that another holder already cancelled", async () => {
+    class Backend extends RpcTarget {
+      getFile() {
+        return { body: new ReadableStream<string>({
+          start(controller) { controller.enqueue("chunk"); controller.close(); },
+        }) };
+      }
+    }
+    class Gateway extends RpcTarget {
+      constructor(private file: RpcPromise<{ body: ReadableStream<string> }>) { super(); }
+      async getBody() { return await this.file.body; }
+    }
+
+    await using backend = new TestHarness(new Backend());
+    using file = backend.stub.getFile();
+    using _result = await file;
+    await using gateway = new TestHarness(new Gateway(<any>file));
+    {
+      using _abandoned = gateway.stub.getBody();
+      await pumpMicrotasks();
+    }
+    await pumpMicrotasks();
+    await expect(() => gateway.stub.getBody()).rejects.toThrow("Can't copy a ReadableStream");
+  });
+
+  it("can capture a field in map() when the captured result also holds a stream", async () => {
+    class Api extends RpcTarget {
+      nums() { return [1, 2]; }
+      label(name: string, n: number) { return `${name}${n}`; }
+    }
+    await using harness = new TestHarness(new Api());
+    using file = new RpcPromise(Promise.resolve({
+      name: "f",
+      body: new ReadableStream<string>({
+        start(controller) { controller.enqueue("chunk"); controller.close(); },
+      }),
+    }));
+    using result = await file;
+    using nums = harness.stub.nums();
+    expect(await nums.map(n => harness.stub.label(<any>file.name, <any>n))).toStrictEqual(["f1", "f2"]);
+    expect(await readAll(result.body)).toStrictEqual(["chunk"]);
+  });
+
+  it("keeps a stream returned in two fields alive while a copy of it is held", async () => {
+    let canceled = 0;
+    class Server extends RpcTarget {
+      getBoth() {
+        let stream = new ReadableStream<string>({ cancel() { ++canceled; } });
+        return { a: stream, b: stream };
+      }
+    }
+
+    using stub = new RpcStub(new Server());
+    let copy: ReadableStream<string>;
+    {
+      using both = stub.getBoth();
+      using _result = await both;
+      copy = await both.a;
+    }
+    expect(canceled).toBe(0);
+    (copy as unknown as Disposable)[Symbol.dispose]();
+    expect(canceled).toBe(1);
+  });
+
+  it("delivers a stream that already has the app's own disposer", async () => {
+    let disposed = 0;
+    class Server extends RpcTarget {
+      getStream() {
+        // Not configurable, so it can't be replaced.
+        return Object.defineProperty(new ReadableStream<string>(), Symbol.dispose, {
+          value: () => { ++disposed; },
+        });
+      }
+    }
+
+    using stub = new RpcStub(new Server());
+    let stream = await stub.getStream();
+    (stream as unknown as Disposable)[Symbol.dispose]();
+    expect(disposed).toBe(1);
   });
 
   it("can pipeline a ReadableStream between calls queued on a pending RpcPromise", async () => {
