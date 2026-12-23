@@ -1498,6 +1498,8 @@ export class RpcPayload {
   }
 
   public dispose() {
+    streamPayloads.get(this.value as object)?.delete(this);
+
     if (this.source === "owned") {
       // Oh good, we can just run through them.
       this.hooks!.forEach(hook => hook.dispose());
