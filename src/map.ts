@@ -24,6 +24,9 @@ class MapBuilder implements Exporter {
 
   constructor(subject: StubHook, path: PropertyPath) {
     if (currentMapBuilder) {
+      // The caller keeps its own reference to the subject, so capture a dup.
+      subject = subject.dup();
+      subject.ignoreUnhandledRejections();
       this.context = {
         parent: currentMapBuilder,
         captures: [],
@@ -140,7 +143,7 @@ class MapBuilder implements Exporter {
   getImport(hook: StubHook, isPromise?: boolean): ImportId | undefined {
     // Promises (including property promises like `user.name`) cannot be `.dup()`'d as promises by
     // the caller, so dup them here instead of consuming the caller's outer promise.
-    if (isPromise && !(hook instanceof MapVariableHook)) {
+    if (isPromise) {
       hook = hook.dup();
       hook.ignoreUnhandledRejections();
     }

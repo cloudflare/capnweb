@@ -5322,3 +5322,65 @@ describe("settled import references", () => {
     expect(harness.server.getStats()).toStrictEqual({imports: 1, exports: 1});
   });
 });
+
+describe("settled wrapper and map() capture regressions", () => {
+  class Api extends RpcTarget {
+    nums() { return [1, 2]; }
+    tags() { return ["a", "b"]; }
+    get list() { return [1, 2]; }
+    get label() { return "ok"; }
+    pair(a: unknown, b: unknown) { return `${a}:${b}`; }
+    join(v: string[]) { return v.join(); }
+    produce() { return "hello"; }
+    consume(v: string) { return v; }
+  }
+  let promiseExports = (h: TestHarness<Api>) =>
+      h.clientTransport.sentLog.filter(m => m.includes('["promise",-'));
+
+  it("nested map() leaves the subject promise usable", async () => {
+    await using harness = new TestHarness(new Api());
+    using nums = harness.stub.nums();
+    using tags = harness.stub.tags();
+    using result = await nums.map(n => tags.map(t => harness.stub.pair(n, t)));
+    expect(result).toStrictEqual([["1:a", "1:b"], ["2:a", "2:b"]]);
+    expect(await tags).toStrictEqual(["a", "b"]);
+  });
+
+  it("map() on a settled wrapper pipelines", async () => {
+    await using harness = new TestHarness(new Api());
+    using wrapped = new RpcPromise<Api>(Promise.resolve(harness.stub.dup()));
+    await pumpMicrotasks();
+    using mapped = wrapped.list.map(n => harness.stub.pair(n, n));
+    expect(await wrapped.join(<any>mapped)).toBe("1:1,2:2");
+    expect(promiseExports(harness)).toStrictEqual([]);
+  });
+
+  it("a property read does not stop later calls in the same tick from pipelining", async () => {
+    await using harness = new TestHarness(new Api());
+    using wrapped = new RpcPromise<Api>(Promise.resolve(harness.stub.dup()));
+    await pumpMicrotasks();
+    let label = Promise.resolve(wrapped.label);
+    await null;  // let the thenable job run wrapped.label.then()
+    using produced = wrapped.produce();
+    expect(await wrapped.consume(produced)).toBe("hello");
+    expect(await label).toBe("ok");
+    expect(promiseExports(harness)).toStrictEqual([]);
+  });
+
+  for (let position of ["argument", "nested subject"]) {
+    it(`rejection of a promise captured as ${position} is reported only to the caller`, async () => {
+      await expectNoUnhandledRejections(async () => {
+        await using harness = new TestHarness(new Api());
+        using nums = harness.stub.nums();
+        let broken = new RpcPromise<string[]>(Promise.reject(new Error("reconnect failed")));
+        harness.serverTransport.fence();
+        let result = position === "argument"
+            ? nums.map(n => harness.stub.pair(n, broken))
+            : nums.map(n => broken.map(t => t));
+        await new Promise(resolve => setTimeout(resolve, 0));
+        harness.serverTransport.releaseFence();
+        await expect(() => result).rejects.toThrow("reconnect failed");
+      });
+    });
+  }
+});

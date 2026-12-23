@@ -921,12 +921,9 @@ class RpcSessionImpl implements Importer, Exporter {
 
     let value = ["remap", id, path, devaluedCaptures, instructions];
 
-    try {
-      this.send(["push", value]);
-    } finally {
-      for (let hook of importsToDispose) {
-        hook.dispose();
-      }
+    this.send(["push", value]);
+    for (let hook of importsToDispose) {
+      hook.dispose();
     }
 
     let entry = new ImportTableEntry(this, this.imports.length, false);

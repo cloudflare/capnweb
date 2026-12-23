@@ -2211,30 +2211,31 @@ export class PromiseStubHook extends StubHook {
     return this.queued === 0 ? this.resolution : undefined;
   }
 
+  private trySettled(op: (hook: StubHook) => StubHook): StubHook | undefined {
+    let hook = this.getSettledHook();
+    if (!hook) return undefined;
+    try {
+      return op(hook);
+    } catch (err) {
+      return new ErrorStubHook(err);
+    }
+  }
+
   private enqueue<T>(
       op: (hook: StubHook) => T | PromiseLike<T>,
       onRejected?: (err: unknown) => T | PromiseLike<T>): Promise<T> {
     ++this.queued;
     return this.promise.then(
         hook => {
-          try {
-            return op(hook);
-          } finally {
-            --this.queued;
-          }
+          --this.queued;
+          return op(hook);
         },
         onRejected);
   }
 
   call(path: PropertyPath, args: RpcPayload): StubHook {
-    let settled = this.getSettledHook();
-    if (settled) {
-      try {
-        return settled.call(path, args);
-      } catch (err) {
-        return new ErrorStubHook(err);
-      }
-    }
+    let settled = this.trySettled(hook => hook.call(path, args));
+    if (settled) return settled;
 
     // Once call() returns (synchronously), we can no longer touch the original args. Since we
     // can't serialize them yet, we have to deep-copy them now.
@@ -2250,15 +2251,6 @@ export class PromiseStubHook extends StubHook {
   }
 
   stream(path: PropertyPath, args: RpcPayload): {promise: Promise<void>, size?: number} {
-    let settled = this.getSettledHook();
-    if (settled) {
-      try {
-        return settled.stream(path, args);
-      } catch (err) {
-        return { promise: Promise.reject(err) };
-      }
-    }
-
     // Not yet resolved — we don't know if this will be local or remote. Deep-copy args and wait.
     // No size is returned because we can't know yet; this means the caller will await the promise,
     // which is the safe default (serialized writes).
@@ -2274,14 +2266,8 @@ export class PromiseStubHook extends StubHook {
   }
 
   map(path: PropertyPath, captures: StubHook[], instructions: unknown[]): StubHook {
-    let settled = this.getSettledHook();
-    if (settled) {
-      try {
-        return settled.map(path, captures, instructions);
-      } catch (err) {
-        return new ErrorStubHook(err);
-      }
-    }
+    let settled = this.trySettled(hook => hook.map(path, captures, instructions));
+    if (settled) return settled;
 
     return new PromiseStubHook(this.enqueue(
         hook => hook.map(path, captures, instructions),
@@ -2296,14 +2282,8 @@ export class PromiseStubHook extends StubHook {
   }
 
   get(path: PropertyPath): StubHook {
-    let settled = this.getSettledHook();
-    if (settled) {
-      try {
-        return settled.get(path);
-      } catch (err) {
-        return new ErrorStubHook(err);
-      }
-    }
+    let settled = this.trySettled(hook => hook.get(path));
+    if (settled) return settled;
 
     // Note: e-order matters for get(), just like call(), in case the property has a getter.
     return new PromiseStubHook(this.enqueue(hook => hook.get(path)));
