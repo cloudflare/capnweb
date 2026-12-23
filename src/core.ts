@@ -888,7 +888,9 @@ export class RpcPayload {
     try {
       result.value = result.deepCopy(value, oldParent, "value", result, /*dupStubs=*/true, owner);
     } catch (err) {
-      result.dispose();
+      // Without an owner, `value` belongs to the app (e.g. it came from a getter), and disposing the
+      // copy would cancel the app's own streams.
+      if (owner) result.dispose();
       throw err;
     }
     return result;
@@ -1054,9 +1056,8 @@ export class RpcPayload {
         }
       }
     } else {
-      // "owned" and being serialized, e.g. a forwarded call or result. The pipe locks the stream
-      // at once, so the payload's own hook can no longer cancel it: create one, as for params.
-      return streamImpl.createReadableStreamHook(stream);
+      // The copy and this payload share the stream, so it is only cancelled once both are disposed.
+      return streamImpl.createReadableStreamHook(stream, /*share=*/true);
     }
   }
 
@@ -1213,10 +1214,7 @@ export class RpcPayload {
         // buffer a copy of the whole body which would usually never be read.
         let stream = <ReadableStream>value;
         let hook: StubHook;
-        if (owner?.source === "owned") {
-          // The copy and `owner` share the stream, so it is only cancelled once both are disposed.
-          hook = streamImpl.createReadableStreamHook(stream, /*share=*/true);
-        } else if (owner) {
+        if (owner) {
           hook = owner.getHookForReadableStream(stream, oldParent, dupStubs);
         } else {
           hook = streamImpl.createReadableStreamHook(stream);

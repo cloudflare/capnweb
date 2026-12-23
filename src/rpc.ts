@@ -326,6 +326,7 @@ class ImportTableEntry {
 
 class RpcImportHook extends StubHook {
   public entry?: ImportTableEntry;  // undefined when we're disposed
+  private canceled?: PromiseWithResolvers<never>;  // rejected if disposed while others share `entry`
 
   // `pulling` is true if we already expect that this import is going to be resolved later, and
   // null if this import is not allowed to be pulled (i.e. it's a stub not a promise).
@@ -419,7 +420,12 @@ class RpcImportHook extends StubHook {
     }
 
     if (!entry.resolution) {
-      return entry.awaitResolution(this);
+      let resolution = entry.awaitResolution(this);
+      if (!entry.pulling) return resolution;
+
+      // Other hooks may share this entry, in which case disposing this one won't abort it.
+      this.canceled ??= Promise.withResolvers<never>();
+      return Promise.race([resolution, this.canceled.promise]);
     }
 
     if (entry.pulling && entry.localRefcount > 1) {
@@ -442,6 +448,9 @@ class RpcImportHook extends StubHook {
     if (entry) {
       if (--entry.localRefcount === 0) {
         entry.dispose();
+      } else {
+        this.canceled?.reject(
+            new Error("RPC was canceled because the RpcPromise was disposed."));
       }
     }
   }
@@ -765,7 +774,7 @@ class RpcSessionImpl implements Importer, Exporter {
     return this.limits;
   }
 
-  createPipe(readable: ReadableStream, readableHook: StubHook): ImportId {
+  createPipe(readable: ReadableStream): ImportId {
     if (this.abortReason) throw this.abortReason;
 
     this.send(["pipe"]);
@@ -778,11 +787,13 @@ class RpcSessionImpl implements Importer, Exporter {
     // Create a proxy WritableStream from the import hook and pump the ReadableStream into it.
     let hook = new RpcImportHook(/*isPromise=*/false, entry);
     let writable = streamImpl.createWritableStreamFromHook(hook);
+    // pipeTo() locks the stream now, and settles with it closed, errored or canceled, so the pipe
+    // doesn't need a hook to clean it up.
     readable.pipeTo(writable).catch(() => {
       // Errors are handled by the writable stream's error handling -- either the write fails
       // and the writable side reports it, or the readable side errors and pipeTo aborts the
-      // writable side. Either way, the hook's disposal will handle cleanup.
-    }).finally(() => readableHook.dispose());
+      // writable side.
+    });
 
     return importId;
   }

@@ -171,9 +171,8 @@ export interface Exporter {
   unexport(ids: Array<ExportId>): void;
 
   // Creates a pipe by sending a ["pipe"] message, then starts pumping the given ReadableStream
-  // into the pipe's writable end. Returns the import ID assigned to the pipe. `hook` should be
-  // disposed when the pipe finishes.
-  createPipe(readable: ReadableStream, hook: StubHook): ImportId;
+  // into the pipe's writable end. Returns the import ID assigned to the pipe.
+  createPipe(readable: ReadableStream): ImportId;
 
   onSendError(error: Error): Error | void;
 }
@@ -508,12 +507,7 @@ export class Devaluator {
             }
           });
 
-          // We can't recurse to devaluateImpl() to serialize the body because it'll call
-          // source.getHookForReadableStream(), adding a hook on the payload which isn't actually
-          // reachable by walking the payload, which will cause trouble later. So we have to
-          // inline it a bit here...
-          let hook = streamImpl.createReadableStreamHook(readable);
-          let importId = this.exporter.createPipe(readable, hook);
+          let importId = this.exporter.createPipe(readable);
           init.body = ["readable", importId];
           init.duplex = (<any>req).duplex || "half";
         }
@@ -589,8 +583,7 @@ export class Devaluator {
         let blob = value as Blob;
 
         let readable = blob.stream();
-        let hook = streamImpl.createReadableStreamHook(readable);
-        let importId = this.exporter.createPipe(readable, hook);
+        let importId = this.exporter.createPipe(readable);
         return ["blob", blob.type, ["readable", importId]];
       }
 
@@ -736,10 +729,9 @@ export class Devaluator {
         }
 
         let ws = <ReadableStream>value;
-        let hook = this.source.getHookForReadableStream(ws, parent);
 
         // Create a pipe and start pumping the ReadableStream into it.
-        let importId = this.exporter.createPipe(ws, hook);
+        let importId = this.exporter.createPipe(ws);
 
         return ["readable", importId];
       }
