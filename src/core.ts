@@ -2197,6 +2197,9 @@ class TargetStubHook extends ValueStubHook {
 export class PromiseStubHook extends StubHook {
   private promise: Promise<StubHook>;
   private resolution: StubHook | undefined;
+  // Operations queued on `this.promise` and not yet delivered. `this.resolution` may be used
+  // directly only when this is zero; otherwise a new operation could overtake queued ones.
+  private queued = 0;
 
   constructor(promise: Promise<StubHook>) {
     super();
@@ -2204,18 +2207,41 @@ export class PromiseStubHook extends StubHook {
     this.promise = promise.then(res => { this.resolution = res; return res; });
   }
 
+  getSettledHook(): StubHook | undefined {
+    return this.queued === 0 ? this.resolution : undefined;
+  }
+
+  private trySettled(op: (hook: StubHook) => StubHook): StubHook | undefined {
+    let hook = this.getSettledHook();
+    if (!hook) return undefined;
+    try {
+      return op(hook);
+    } catch (err) {
+      return new ErrorStubHook(err);
+    }
+  }
+
+  private enqueue<T>(
+      op: (hook: StubHook) => T | PromiseLike<T>,
+      onRejected?: (err: unknown) => T | PromiseLike<T>): Promise<T> {
+    ++this.queued;
+    return this.promise.then(
+        hook => {
+          --this.queued;
+          return op(hook);
+        },
+        onRejected);
+  }
+
   call(path: PropertyPath, args: RpcPayload): StubHook {
-    // Note: We can't use `resolution` even if it's available because it could technically break
-    //   e-order: A call() that arrives just after the resolution could be delivered faster than
-    //   a call() that arrives just before. Keeping the promise around and always waiting on it
-    //   avoids the problem.
-    // TODO: Is there a way around this?
+    let settled = this.trySettled(hook => hook.call(path, args));
+    if (settled) return settled;
 
     // Once call() returns (synchronously), we can no longer touch the original args. Since we
     // can't serialize them yet, we have to deep-copy them now.
     args.ensureDeepCopied();
 
-    return new PromiseStubHook(this.promise.then(
+    return new PromiseStubHook(this.enqueue(
         hook => hook.call(path, args),
         err => {
           // The backing promise rejected, so no callee ever existed to take ownership of `args`.
@@ -2229,7 +2255,7 @@ export class PromiseStubHook extends StubHook {
     // No size is returned because we can't know yet; this means the caller will await the promise,
     // which is the safe default (serialized writes).
     args.ensureDeepCopied();
-    let promise = this.promise.then(
+    let promise = this.enqueue(
         hook => hook.stream(path, args).promise,
         err => {
           // The backing promise rejected, so no callee ever existed to take ownership of `args`.
@@ -2240,7 +2266,10 @@ export class PromiseStubHook extends StubHook {
   }
 
   map(path: PropertyPath, captures: StubHook[], instructions: unknown[]): StubHook {
-    return new PromiseStubHook(this.promise.then(
+    let settled = this.trySettled(hook => hook.map(path, captures, instructions));
+    if (settled) return settled;
+
+    return new PromiseStubHook(this.enqueue(
         hook => hook.map(path, captures, instructions),
         err => {
           // The backing promise rejected, so no callee ever existed to take ownership of the
@@ -2253,8 +2282,11 @@ export class PromiseStubHook extends StubHook {
   }
 
   get(path: PropertyPath): StubHook {
+    let settled = this.trySettled(hook => hook.get(path));
+    if (settled) return settled;
+
     // Note: e-order matters for get(), just like call(), in case the property has a getter.
-    return new PromiseStubHook(this.promise.then(hook => hook.get(path)));
+    return new PromiseStubHook(this.enqueue(hook => hook.get(path)));
   }
 
   dup(): StubHook {
@@ -2294,7 +2326,7 @@ export class PromiseStubHook extends StubHook {
     // was just recently delivered, promise waiters may not have had a chance to consume it yet,
     // and disposing it would preempt them. If we always wait on `this.promise` then we'll
     // run after anything that was queued before us.
-    this.promise.then(hook => hook.dispose(), () => {});
+    this.enqueue(hook => hook.dispose(), () => {});
   }
 
   onBroken(callback: (error: any) => void): void {
