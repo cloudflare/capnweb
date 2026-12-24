@@ -1153,7 +1153,9 @@ function wrapRpcPromise(
       if (STUB_PASSTHROUGH_METHODS.has(prop))
         return Reflect.get(target, prop, receiver);
       // A service-less stub (e.g. recursive) has no method list to check, so pass the call through instead of throwing.
-      if (isUnknownSurfaceStub(returns))
+      // Likewise on the server for any return that isn't a declared service, such as `A | B` or `any`: calls made once it
+      // settles aren't checked either.
+      if (isUnknownSurfaceStub(returns) || (side === "server" && !serviceNameFor(returns)))
         return Reflect.get(target, prop, receiver);
       return missingMethod(serviceNameFor(returns) ?? formatPath(path), prop);
     },
