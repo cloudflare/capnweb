@@ -1292,6 +1292,11 @@ export class RpcPayload {
     }
   }
 
+  // Whether the payload contains promises. Call ensureDeepCopied() first.
+  public hasPromises(): boolean {
+    return this.promises!.length > 0;
+  }
+
   // Resolve all promises in this payload and then assign the final value into `parent[property]`,
   // or `parent.set(key, value)` if `parent` is a `Map`.
   private deliverTo(parent: object, property: PropertyName, promises: Promise<any>[]): void {
@@ -1349,6 +1354,7 @@ export class RpcPayload {
   // The payload is automatically disposed after the call completes. The caller should not call
   // dispose().
   public async deliverCall(func: Function, thisArg: object | undefined): Promise<RpcPayload> {
+    let argsInUse = false;
     try {
       let promises: Promise<void>[] = [];
       this.deliverTo(this, "value", promises);
@@ -1363,6 +1369,18 @@ export class RpcPayload {
       // Call the function.
       let result = Function.prototype.apply.call(func, thisArg, this.value);
 
+      if (workersModule && result instanceof workersModule.RpcPromise) {
+        // Awaiting a workerd-native promise here would make pipelined calls wait for a round trip.
+        // Wrap it so that they can be sent while it is pending. The callee may still be using the
+        // args until it settles.
+        let settled = result
+            .then((value: unknown) => new PayloadStubHook(RpcPayload.fromAppReturn(value)))
+            .finally(() => this.dispose());
+        argsInUse = true;
+        result = new RpcPromise(
+            new PromiseStubHook(settled, TargetStubHook.create(result, undefined)), []);
+      }
+
       if (result instanceof RpcPromise) {
         // Special case: If the function immediately returns RpcPromise, we don't want to await it,
         // since that will actually wait for the promise. Instead we want to construct a payload
@@ -1374,7 +1392,7 @@ export class RpcPayload {
         return RpcPayload.fromAppReturn(await result);
       }
     } finally {
-      this.dispose();
+      if (!argsInUse) this.dispose();
     }
   }
 
@@ -2201,7 +2219,9 @@ export class PromiseStubHook extends StubHook {
   // directly only when this is zero; otherwise a new operation could overtake queued ones.
   private queued = 0;
 
-  constructor(promise: Promise<StubHook>) {
+  // `pipeline`, if given, takes calls while `promise` is still pending. It is only borrowed: never
+  // dispose it, since disposing a native promise also disposes its result, which `promise` owns.
+  constructor(promise: Promise<StubHook>, private pipeline?: StubHook) {
     super();
 
     this.promise = promise.then(res => { this.resolution = res; return res; });
@@ -2240,6 +2260,16 @@ export class PromiseStubHook extends StubHook {
     // Once call() returns (synchronously), we can no longer touch the original args. Since we
     // can't serialize them yet, we have to deep-copy them now.
     args.ensureDeepCopied();
+
+    // Queue behind anything already queued. A call with promises in its args also queues: sent now,
+    // it would wait for them while later calls overtake it. So does a call through a numeric key,
+    // like `rooms["42"].join()`, because workerd's promises don't support those.
+    if (this.pipeline && this.queued === 0 && !args.hasPromises() &&
+        !path.some(part => Number.isInteger(Number(part)))) {
+      // If this promise rejects, so does the pipelined call, which reports the error.
+      this.ignoreUnhandledRejections();
+      return this.pipeline.call(path, args);
+    }
 
     return new PromiseStubHook(this.enqueue(
         hook => hook.call(path, args),
