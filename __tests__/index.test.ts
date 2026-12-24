@@ -4878,32 +4878,681 @@ describe("ReadableStream over RPC", () => {
     expect(await pending.readBody(request)).toBe("queued body");
   });
 
-  it("refuses to copy a ReadableStream out of a result that was already delivered", async () => {
+  async function readAll<T>(stream: ReadableStream<T>): Promise<T[]> {
+    let out: T[] = [];
+    let reader = stream.getReader();
+    for (;;) {
+      let res = await reader.read();
+      if (res.done) break;
+      out.push(res.value);
+    }
+    return out;
+  }
+
+  it("can read a ReadableStream off a settled result even after disposing the result", async () => {
     class StreamProvider extends RpcTarget {
       getObject() {
         return {
           stream: new ReadableStream<string>({
             start(controller) {
-              controller.enqueue("chunk");
+              controller.enqueue("a");
+              controller.enqueue("b");
               controller.close();
-            }
+            },
           })
         };
+      }
+      getNested() {
+        return { stream: new RpcPromise(this.getStream()) };
+      }
+      async getStream() {
+        return new ReadableStream<string>({
+          start(controller) {
+            controller.enqueue("x");
+            controller.enqueue("y");
+            controller.close();
+          },
+        });
       }
     }
 
     await using harness = new TestHarness(new StreamProvider());
-    using promise = harness.stub.getObject();
-    let result = await promise;
 
-    // The result already holds the stream. A second holder isn't supported, and must fail rather
-    // than receive a stream which disposing the result would cancel.
-    await expect(() => promise.stream).rejects.toThrow("Can't copy a ReadableStream");
+    // Settled result disposed before reading the stream copied off it.
+    let stream: ReadableStream<string>;
+    {
+      using promise = harness.stub.getObject();
+      using _result = await promise;
+      stream = await promise.stream;
+    }
+    await pumpMicrotasks();
+    expect(await readAll(stream)).toStrictEqual(["a", "b"]);
 
-    // The result's own stream is unaffected.
-    let reader = result.stream.getReader();
-    expect(await reader.read()).toEqual({ done: false, value: "chunk" });
-    expect((await reader.read()).done).toBe(true);
+    // Reading after the settled result was already disposed must still reject.
+    {
+      using promise = harness.stub.getObject();
+      let result = await promise;
+      result[Symbol.dispose]();
+      await expect(() => promise.stream).rejects.toThrow("Can't copy a ReadableStream");
+    }
+
+    // Reading the same settled stream property twice chains disposers on the shared stream object,
+    // so disposing the returned stream + original promise cancels it without leaking a refcount.
+    {
+      let s1: ReadableStream<string>;
+      let s2: ReadableStream<string>;
+      {
+        using promise = harness.stub.getObject();
+        using _result = await promise;
+        s1 = await promise.stream;
+        s2 = await promise.stream;
+        expect(s2).toBe(s1);
+      }
+      await pumpMicrotasks();
+      (s1 as unknown as Disposable)[Symbol.dispose]();
+      await pumpMicrotasks();
+      expect(await readAll(s1)).toStrictEqual([]);
+    }
+
+    // Stream substituted into a settled result from a nested promise (direct and forwarded).
+    let nestedStream: ReadableStream<string>;
+    {
+      using promise = harness.stub.getNested();
+      using _result = await promise;
+      nestedStream = await promise.stream;
+    }
+    await pumpMicrotasks();
+    expect(await readAll(nestedStream)).toStrictEqual(["x", "y"]);
+
+    await using broker = new TestHarness(harness.stub.dup());
+    let forwardedNested: ReadableStream<string>;
+    {
+      using promise = broker.stub.getNested();
+      using _result = await promise;
+      forwardedNested = await promise.stream;
+    }
+    await pumpMicrotasks();
+    expect(await readAll(forwardedNested)).toStrictEqual(["x", "y"]);
+  });
+
+  it("can map() over fields holding ReadableStreams (direct, settled, nested, local, and forwarded)", async () => {
+    const makeStream = (...chunks: string[]) => new ReadableStream<string>({
+      start(controller) {
+        for (let chunk of chunks) controller.enqueue(chunk);
+        controller.close();
+      },
+    });
+
+    class FileServer extends RpcTarget {
+      getFiles() {
+        return [
+          { name: "one", body: makeStream("1a", "1b") },
+          { name: "two", body: makeStream("2a") },
+        ];
+      }
+      getGroups() {
+        return [{ files: this.getFiles() }];
+      }
+    }
+
+    // Local stub map().
+    {
+      using local = new RpcStub(new FileServer());
+      using files = local.getFiles();
+      let bodies = await files.map(f => f.body);
+      expect(await Promise.all(bodies.map(readAll))).toStrictEqual([["1a", "1b"], ["2a"]]);
+    }
+
+    // Direct RPC: pipelined, settled, and nested map().
+    await using harness = new TestHarness(new FileServer());
+    {
+      using files = harness.stub.getFiles();
+      let bodies = await files.map(f => f.body);
+      expect(await Promise.all(bodies.map(readAll))).toStrictEqual([["1a", "1b"], ["2a"]]);
+    }
+    {
+      using files = harness.stub.getFiles();
+      using _settled = await files;
+      let bodies = await files.map(f => f.body);
+      expect(await Promise.all(bodies.map(readAll))).toStrictEqual([["1a", "1b"], ["2a"]]);
+    }
+    {
+      using groups = harness.stub.getGroups();
+      let nested = await groups.map(g => g.files.map(f => f.body));
+      expect(await Promise.all(nested[0].map(readAll)))
+          .toStrictEqual([["1a", "1b"], ["2a"]]);
+    }
+
+    // Forwarded RPC (caller -> broker -> server): pipelined map() forwards element stream
+    // promises by sharing their imports, with no extra push/pull frames back to the server.
+    await using broker = new TestHarness(harness.stub.dup());
+    {
+      harness.clientTransport.sentLog.length = 0;
+      using files = broker.stub.getFiles();
+      let bodies = await files.map(f => f.body);
+      expect(await Promise.all(bodies.map(readAll))).toStrictEqual([["1a", "1b"], ["2a"]]);
+      let nonRelease = harness.clientTransport.sentLog.filter(m => !m.startsWith('["release"'));
+      expect(nonRelease.filter(m => m.startsWith('["push"'))).toHaveLength(2);
+      expect(nonRelease.filter(m => m.startsWith('["pull"'))).toHaveLength(1);
+    }
+    {
+      using files = broker.stub.getFiles();
+      using _settled = await files;
+      let bodies = await files.map(f => f.body);
+      expect(await Promise.all(bodies.map(readAll))).toStrictEqual([["1a", "1b"], ["2a"]]);
+    }
+    {
+      // Two-level nested map() through a forwarded broker must not issue redundant pipeline
+      // requests for inner pulling stream promises.
+      using groups = broker.stub.getGroups();
+      let nested = await groups.map(g => g.files.map(f => f.body));
+      expect(await Promise.all(nested[0].map(readAll)))
+          .toStrictEqual([["1a", "1b"], ["2a"]]);
+      await pumpMicrotasks();
+    }
+  });
+
+  it("forwards two-level nested promises ending in a ReadableStream or stub without hanging or premature disposal", async () => {
+    class BoxServer extends RpcTarget {
+      getDeepStream() {
+        let stream = new ReadableStream<string>({
+          start(controller) {
+            controller.enqueue("deep-1");
+            controller.enqueue("deep-2");
+            controller.close();
+          },
+        });
+        return {
+          a: new RpcPromise(Promise.resolve({
+            s: new RpcPromise(Promise.resolve(stream)),
+          })),
+        };
+      }
+      gates: Array<PromiseWithResolvers<Counter>> = [];
+      getGatedBox() {
+        let gate = Promise.withResolvers<Counter>();
+        this.gates.push(gate);
+        return {
+          box: {
+            inner: new RpcPromise(gate.promise),
+          },
+        };
+      }
+    }
+
+    let server = new BoxServer();
+    await using backend = new TestHarness(server);
+    await using broker = new TestHarness(backend.stub.dup());
+
+    // Forwarded two-level nested promise ending in a ReadableStream.
+    {
+      using res = await broker.stub.getDeepStream();
+      expect(await readAll(res.a.s)).toStrictEqual(["deep-1", "deep-2"]);
+    }
+
+    // Shared pulling entry gives independent lifetimes when two pulls share a pending inner
+    // promise, with no extra upstream push.
+    for (let disposeOuterFirst of [true, false]) {
+      using outer = backend.stub.getGatedBox();
+      let outerDone = outer.then(v => v);
+      await pumpMicrotasks();
+
+      // Outer has resolved to `{ box: { inner: <pending pulling import> } }`, while `gate` is
+      // still pending. Pulling `outer.box` copies `box`, which shares that import.
+      backend.clientTransport.sentLog.length = 0;
+      let boxDone = outer.box.then(v => v);
+      await pumpMicrotasks();
+      expect(backend.clientTransport.sentLog.filter(m => m.startsWith('["push"'))).toHaveLength(0);
+
+      server.gates.pop()!.resolve(new Counter(10));
+      let r1 = await outerDone;
+      let r2 = await boxDone;
+
+      if (disposeOuterFirst) {
+        r1[Symbol.dispose]();
+        await pumpMicrotasks();
+        expect(await r2.inner.increment(5)).toBe(15);
+        r2[Symbol.dispose]();
+      } else {
+        r2[Symbol.dispose]();
+        await pumpMicrotasks();
+        expect(await r1.box.inner.increment(7)).toBe(17);
+        r1[Symbol.dispose]();
+      }
+    }
+  });
+
+  it("does not ask twice for a stream nested in a result whose promise is still pending", async () => {
+    let gate = Promise.withResolvers<void>();
+    class Backend extends RpcTarget {
+      async getStream() {
+        await gate.promise;
+        return new ReadableStream<string>({
+          start(controller) { controller.enqueue("late"); controller.close(); },
+        });
+      }
+    }
+    class Gateway extends RpcTarget {
+      constructor(private backend: RpcStub<Backend>) { super(); }
+      getFile() { return { name: "one", body: this.backend.getStream() }; }
+    }
+
+    await using backend = new TestHarness(new Backend());
+    await using gateway = new TestHarness(new Gateway(backend.stub.dup()));
+    using file = gateway.stub.getFile();
+    let whole = file.then(v => v);
+    await pumpMicrotasks();
+
+    // `file` has arrived, but its `body` has not.
+    let body = file.body.then(v => v);
+    await pumpMicrotasks();
+    gate.resolve();
+    expect(await readAll(await body)).toStrictEqual(["late"]);
+    (await whole)[Symbol.dispose]();
+  });
+
+  it("gives each reader of a pending nested promise its own copy, and releases both", async () => {
+    let gate = Promise.withResolvers<Counter>();
+    class Server extends RpcTarget {
+      getBox() { return { inner: new RpcPromise(gate.promise) }; }
+    }
+
+    await using harness = new TestHarness(new Server());
+    using box = harness.stub.getBox();
+    let whole = box.then(v => v);
+    await pumpMicrotasks();
+    let inner = box.inner.then(v => v);
+    await pumpMicrotasks();
+    gate.resolve(new Counter(10));
+
+    using copy = await inner;
+    using result = await whole;
+    result.inner[Symbol.dispose]();
+    await pumpMicrotasks();
+    expect(await copy.increment(5)).toBe(15);
+  });
+
+  it("refuses to copy a stream that another holder already cancelled", async () => {
+    class Backend extends RpcTarget {
+      getFile() {
+        return { body: new ReadableStream<string>({
+          start(controller) { controller.enqueue("chunk"); controller.close(); },
+        }) };
+      }
+    }
+    class Gateway extends RpcTarget {
+      constructor(private file: RpcPromise<{ body: ReadableStream<string> }>) { super(); }
+      async getBody() { return await this.file.body; }
+    }
+
+    await using backend = new TestHarness(new Backend());
+    using file = backend.stub.getFile();
+    using _result = await file;
+    await using gateway = new TestHarness(new Gateway(<any>file));
+    {
+      using _abandoned = gateway.stub.getBody();
+      await pumpMicrotasks();
+    }
+    await pumpMicrotasks();
+    await expect(() => gateway.stub.getBody()).rejects.toThrow("Can't copy a ReadableStream");
+  });
+
+  it("can capture a field in map() when the captured result also holds a stream", async () => {
+    class Api extends RpcTarget {
+      nums() { return [1, 2]; }
+      label(name: string, n: number) { return `${name}${n}`; }
+    }
+    await using harness = new TestHarness(new Api());
+    using file = new RpcPromise(Promise.resolve({
+      name: "f",
+      body: new ReadableStream<string>({
+        start(controller) { controller.enqueue("chunk"); controller.close(); },
+      }),
+    }));
+    using result = await file;
+    using nums = harness.stub.nums();
+    expect(await nums.map(n => harness.stub.label(<any>file.name, <any>n))).toStrictEqual(["f1", "f2"]);
+    expect(await readAll(result.body)).toStrictEqual(["chunk"]);
+  });
+
+  it("keeps a stream returned in two fields alive while a copy of it is held", async () => {
+    let canceled = 0;
+    class Server extends RpcTarget {
+      getBoth() {
+        let stream = new ReadableStream<string>({ cancel() { ++canceled; } });
+        return { a: stream, b: stream };
+      }
+    }
+
+    using stub = new RpcStub(new Server());
+    let copy: ReadableStream<string>;
+    {
+      using both = stub.getBoth();
+      using _result = await both;
+      copy = await both.a;
+    }
+    expect(canceled).toBe(0);
+    (copy as unknown as Disposable)[Symbol.dispose]();
+    expect(canceled).toBe(1);
+  });
+
+  it("delivers a stream that already has the app's own disposer", async () => {
+    let disposed = 0;
+    class Server extends RpcTarget {
+      getStream() {
+        // Not configurable, so it can't be replaced.
+        return Object.defineProperty(new ReadableStream<string>(), Symbol.dispose, {
+          value: () => { ++disposed; },
+        });
+      }
+    }
+
+    using stub = new RpcStub(new Server());
+    let stream = await stub.getStream();
+    (stream as unknown as Disposable)[Symbol.dispose]();
+    expect(disposed).toBe(1);
+  });
+
+  it("cancels a stream with its result after a local call stopped reading it", async () => {
+    let canceled = 0;
+    class Server extends RpcTarget {
+      getFile() {
+        return { body: new ReadableStream<string>({ cancel() { ++canceled; } }) };
+      }
+    }
+    let reader: ReadableStreamDefaultReader<string> | undefined;
+    class Peeker extends RpcTarget {
+      start(stream: ReadableStream<string>) { reader = stream.getReader(); }
+    }
+
+    using stub = new RpcStub(new Server());
+    using peeker = new RpcStub(new Peeker());
+    {
+      using file = stub.getFile();
+      using result = await file;
+      await peeker.start(result.body);  // returns while still holding the lock
+      reader!.releaseLock();
+      expect(canceled).toBe(0);
+    }
+    expect(canceled).toBe(1);
+  });
+
+  it("cancels a stream with its result after map() refused to capture it", async () => {
+    let canceled = 0;
+    class Server extends RpcTarget {
+      getFile() {
+        return { body: new ReadableStream<string>({ cancel() { ++canceled; } }) };
+      }
+      nums() { return [1, 2]; }
+      upload(n: number, body: ReadableStream<string>) { return n; }
+    }
+
+    using stub = new RpcStub(new Server());
+    {
+      using file = stub.getFile();
+      using result = await file;
+      using nums = stub.nums();
+      expect(() => nums.map(n => stub.upload(<any>n, result.body)))
+          .toThrow("Cannot send ReadableStream inside a mapper function");
+      // A copy must join the result's own hold on the stream, not one left behind by map().
+      let copy = await file.body;
+      (copy as unknown as Disposable)[Symbol.dispose]();
+      expect(canceled).toBe(0);
+    }
+    expect(canceled).toBe(1);
+  });
+
+  it("cancels a stream when an object that also returned it disposes the result it came from", async () => {
+    let canceled = 0;
+    class Server extends RpcTarget {
+      getFile() {
+        return { body: new ReadableStream<string>({ cancel() { ++canceled; } }) };
+      }
+    }
+    class Session extends RpcTarget {
+      #file?: { body: ReadableStream<string> } & Disposable;
+      constructor(private server: RpcStub<Server>) { super(); }
+      async open() {
+        this.#file = <any>await this.server.getFile();
+        return this.#file!.body;
+      }
+      close() { this.#file![Symbol.dispose](); }
+    }
+
+    using server = new RpcStub(new Server());
+    using session = new RpcStub(new Session(server));
+    await session.open();
+    expect(canceled).toBe(0);
+    await session.close();
+    expect(canceled).toBe(1);
+  });
+
+  it("leaves the app's own stream alone when copying the object around it fails", async () => {
+    class Connection extends RpcTarget {
+      #io = {
+        input: new ReadableStream<string>({
+          start(controller) { controller.enqueue("chunk"); controller.close(); },
+        }),
+        output: new WritableStream<string>(),
+      };
+      get io() { return this.#io; }
+    }
+
+    using stub = new RpcStub(new Connection());
+    let io = await stub.io;
+    // The first read locked `output`, so a second one can't copy it.
+    await expect(() => stub.io).rejects.toThrow();
+    expect(await readAll(io.input)).toStrictEqual(["chunk"]);
+  });
+
+  it("rejects a pending await when disposed, even if another reader shares the promise", async () => {
+    let gate = Promise.withResolvers<string>();
+    class Server extends RpcTarget {
+      getBox() { return { inner: new RpcPromise(gate.promise) }; }
+    }
+
+    await using harness = new TestHarness(new Server());
+    let box = harness.stub.getBox();
+    let whole = box.then(v => v);
+    await pumpMicrotasks();
+    let inner = box.inner.then(v => v);
+    await pumpMicrotasks();
+
+    box[Symbol.dispose]();
+    await expect(() => whole).rejects.toThrow("RPC was canceled because the RpcPromise was disposed");
+    gate.resolve("late");
+    expect(await inner).toBe("late");
+  });
+
+  it("resolves a pending await of a call that was disposed while a queued map() uses it", async () => {
+    let boxGate = Promise.withResolvers<{name: string}>();
+    class Server extends RpcTarget {
+      getBox() { return boxGate.promise; }
+    }
+
+    await using harness = new TestHarness(new Server());
+    let numsGate = Promise.withResolvers<number[]>();
+    using nums = new RpcPromise(numsGate.promise);
+    let box = harness.stub.getBox();
+    let whole = box.then(v => v);
+    let mapped = nums.map(n => [n, box.name]).then(v => v);
+
+    box[Symbol.dispose]();
+    boxGate.resolve({ name: "hello" });
+    expect(await whole).toStrictEqual({ name: "hello" });
+    numsGate.resolve([1]);
+    expect(await mapped).toStrictEqual([[1, "hello"]]);
+  });
+
+  it("keeps a dup() of a pending call usable after the call's own result is disposed", async () => {
+    class Server extends RpcTarget {
+      getBox() { return { counter: new Counter(10) }; }
+    }
+
+    await using harness = new TestHarness(new Server());
+    using box = harness.stub.getBox();
+    using copy = box.dup();
+    (await box)[Symbol.dispose]();
+    await pumpMicrotasks();
+    expect(await copy.counter.increment(5)).toBe(15);
+  });
+
+  it("delivers a Request body from a call that a queued map() has captured", async () => {
+    class Server extends RpcTarget {
+      getUpload() {
+        return {
+          name: "a",
+          req: new Request("http://example.com/", { method: "POST", body: "body" }),
+        };
+      }
+    }
+
+    await using harness = new TestHarness(new Server());
+    let gate = Promise.withResolvers<number[]>();
+    using nums = new RpcPromise(gate.promise);
+    using upload = harness.stub.getUpload();
+    let mapped = nums.map(n => [n, upload.name]).then(v => v);
+    using result = await upload;
+    expect(await upload).toBe(result);  // a second await must not try to copy the Request either
+    expect(await result.req.text()).toBe("body");
+    gate.resolve([1]);
+    expect(await mapped).toStrictEqual([[1, "a"]]);
+  });
+
+  it("can pipeline a ReadableStream between calls queued on a pending RpcPromise", async () => {
+    class Api extends RpcTarget {
+      produce() {
+        return new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("queued-stream"));
+            controller.close();
+          },
+        });
+      }
+      async consume(stream: ReadableStream<Uint8Array>) {
+        return await new Response(stream).text();
+      }
+    }
+
+    await using harness = new TestHarness(new Api());
+    let {promise, resolve} = Promise.withResolvers<RpcStub<Api>>();
+    using wrapped = new RpcPromise<Api>(promise);
+
+    using produced = wrapped.produce();
+    let consumed = wrapped.consume(produced);
+    resolve(harness.stub.dup());
+
+    expect(await consumed).toBe("queued-stream");
+  });
+
+  it("cancels a re-returned backend stream when the outer call is disposed unpulled", async () => {
+    class Backend extends RpcTarget {
+      getStream() {
+        return new ReadableStream<string>({
+          start(controller) {
+            controller.enqueue("chunk");
+            controller.close();
+          },
+        });
+      }
+    }
+    let relayedStream: ReadableStream<string> | undefined;
+    class Gateway extends RpcTarget {
+      constructor(private backend: RpcStub<Backend>) { super(); }
+      async relay() {
+        relayedStream = await this.backend.getStream();
+        return relayedStream;
+      }
+    }
+
+    await using backend = new TestHarness(new Backend());
+    await using gateway = new TestHarness(new Gateway(backend.stub.dup()));
+    {
+      using _unpulled = gateway.stub.relay();
+      await pumpMicrotasks();
+    }
+    await pumpMicrotasks();
+    // Disposing the unpulled gateway call must cancel the relayed stream (dropping buffered chunks).
+    expect(relayedStream).toBeDefined();
+    expect(await readAll(relayedStream!)).toStrictEqual([]);
+  });
+
+  it("handles Response and Request bodies copied off a settled result and rolls back partial copies", async () => {
+    class FetchProvider extends RpcTarget {
+      getResponseBox() {
+        return { resp: new Response("response body", { status: 201 }) };
+      }
+      getRequestBox() {
+        return {
+          getReq: new Request("http://example.com/get"),
+          postReq: new Request("http://example.com/post", { method: "POST", body: "request body" }),
+        };
+      }
+      getMixedBox() {
+        return {
+          pair: {
+            stream: new ReadableStream<string>({
+              start(controller) {
+                controller.enqueue("chunk");
+                controller.close();
+              },
+            }),
+            req: new Request("http://example.com/post", { method: "POST", body: "request body" }),
+          }
+        };
+      }
+    }
+
+    await using harness = new TestHarness(new FetchProvider());
+
+    // Response off a settled result remains readable after the result is disposed, and vice versa.
+    let copiedResp: Response;
+    {
+      using promise = harness.stub.getResponseBox();
+      using _result = await promise;
+      copiedResp = await promise.resp;
+    }
+    await pumpMicrotasks();
+    expect(copiedResp.status).toBe(201);
+    expect(await copiedResp.text()).toBe("response body");
+
+    {
+      using promise = harness.stub.getResponseBox();
+      using result = await promise;
+      let copy = await promise.resp;
+      (copy as unknown as Disposable)[Symbol.dispose]();
+      await pumpMicrotasks();
+      expect(await result.resp.text()).toBe("response body");
+    }
+
+    // Bodyless Request copies cleanly.
+    let supportsRequestBody = new Request("http://example.com/", { method: "POST", body: "x" }).body !== undefined;
+    {
+      using promise = harness.stub.getRequestBox();
+      using result = await promise;
+      let copiedGet = await promise.getReq;
+      expect(copiedGet.url).toBe("http://example.com/get");
+      if (supportsRequestBody) {
+        await expect(() => promise.postReq).rejects.toThrow("Can't copy a Request with a body");
+        expect(await result.postReq.text()).toBe("request body");
+      } else {
+        await result.postReq.text();
+      }
+    }
+
+    // Failed partial deep-copy rolls back already-duped stream hooks so disposal still cancels.
+    if (supportsRequestBody) {
+      let mixedStream: ReadableStream<string>;
+      {
+        using promise = harness.stub.getMixedBox();
+        using result = await promise;
+        mixedStream = result.pair.stream;
+        await expect(() => promise.pair).rejects.toThrow("Can't copy a Request with a body");
+        expect(await result.pair.req.text()).toBe("request body");
+      }
+      await pumpMicrotasks();
+      expect(await readAll(mixedStream)).toStrictEqual([]);
+    }
   });
 });
 

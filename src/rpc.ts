@@ -190,7 +190,7 @@ type OnBrokenRegistration = {callback: (error: any) => void, index: number};
 class ImportTableEntry {
   // `pulling` is true if the peer will resolve this import without being sent a "pull" message.
   constructor(public session: RpcSessionImpl, public importId: number,
-              private pulling: boolean) {}
+              public readonly pulling: boolean) {}
 
   public localRefcount: number = 0;
   public remoteRefcount: number = 1;
@@ -251,13 +251,25 @@ class ImportTableEntry {
     }
   }
 
-  async awaitResolution(): Promise<RpcPayload> {
+  // Waits for the resolution, then pulls it through `hook` if given.
+  async awaitResolution(hook?: RpcImportHook): Promise<RpcPayload> {
     if (!this.activePull) {
       if (!this.pulling) this.session.sendPull(this.importId);
       this.activePull = Promise.withResolvers<void>();
     }
     await this.activePull.promise;
-    return this.resolution!.pull();
+    return (hook ?? this.resolution!).pull();
+  }
+
+  // Trades one hook's reference to this shared entry for an entry of its own, holding a copy of the
+  // resolution. Uses get() rather than dup() so that a value that can't be copied becomes an error
+  // for this hook alone.
+  detach(): ImportTableEntry {
+    let own = new ImportTableEntry(this.session, this.importId, this.pulling);
+    own.resolution = this.resolution!.get([]);
+    own.localRefcount = 1;
+    --this.localRefcount;
+    return own;
   }
 
   dispose() {
@@ -314,6 +326,7 @@ class ImportTableEntry {
 
 class RpcImportHook extends StubHook {
   public entry?: ImportTableEntry;  // undefined when we're disposed
+  private canceled?: PromiseWithResolvers<never>;  // rejected if disposed while others share `entry`
 
   // `pulling` is true if we already expect that this import is going to be resolved later, and
   // null if this import is not allowed to be pulled (i.e. it's a stub not a promise).
@@ -386,6 +399,10 @@ class RpcImportHook extends StubHook {
     let entry = this.getEntry();
     if (entry.resolution) {
       return entry.resolution.get(path);
+    } else if (path.length === 0 && entry.pulling) {
+      // The peer is already sending this resolution. Asking for it again would make it send any
+      // stream inside a second time, so share the one that's coming.
+      return new RpcImportHook(/*isPromise=*/true, entry);
     } else {
       return entry.session.sendCall(entry.importId, path);
     }
@@ -402,11 +419,20 @@ class RpcImportHook extends StubHook {
       throw new Error("Can't pull this hook because it's not a promise hook.");
     }
 
-    if (entry.resolution) {
-      return entry.resolution.pull();
+    if (!entry.resolution) {
+      if (!entry.pulling) return entry.awaitResolution();
+
+      // Other hooks may share this entry, in which case disposing this one won't abort it.
+      this.canceled ??= Promise.withResolvers<never>();
+      return Promise.race([entry.awaitResolution(this), this.canceled.promise]);
     }
 
-    return entry.awaitResolution();
+    if (entry.pulling && entry.localRefcount > 1) {
+      // The app disposes the payload we return, which must not affect the other hooks.
+      entry = this.entry = entry.detach();
+    }
+
+    return entry.resolution!.pull();
   }
 
   ignoreUnhandledRejections(): void {
@@ -421,6 +447,9 @@ class RpcImportHook extends StubHook {
     if (entry) {
       if (--entry.localRefcount === 0) {
         entry.dispose();
+      } else {
+        this.canceled?.reject(
+            new Error("RPC was canceled because the RpcPromise was disposed."));
       }
     }
   }
@@ -744,8 +773,9 @@ class RpcSessionImpl implements Importer, Exporter {
     return this.limits;
   }
 
-  createPipe(readable: ReadableStream, readableHook: StubHook): ImportId {
+  createPipe(readable: ReadableStream, getHook: () => StubHook): ImportId {
     if (this.abortReason) throw this.abortReason;
+    let readableHook = getHook();
 
     this.send(["pipe"]);
 

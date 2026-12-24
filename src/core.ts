@@ -221,7 +221,7 @@ export type StreamImpl = {
 
   // Creates a minimal StubHook wrapping a local ReadableStream for disposal tracking.
   // The hook's dispose() will cancel the stream.
-  createReadableStreamHook(stream: ReadableStream): StubHook;
+  createReadableStreamHook(stream: ReadableStream, share?: boolean): StubHook;
 }
 
 // Inner interface backing an RpcStub or RpcPromise.
@@ -746,6 +746,10 @@ export function mapKeyToPropertyName(key: unknown): PropertyName {
 
 export type LocatedPromise = {parent: object, property: PropertyName, promise: RpcPromise};
 
+// The payloads that have delivered each ReadableStream to the app. Reading a stream off a settled
+// result twice delivers the same object from two payloads, and its disposer must release both.
+const streamPayloads = new WeakMap<object, Set<RpcPayload>>();
+
 // Represents the params to an RPC call, or the resolution of an RPC promise, as it passes
 // through the system.
 //
@@ -881,7 +885,14 @@ export class RpcPayload {
   public static deepCopyFrom(
       value: unknown, oldParent: object | undefined, owner: RpcPayload | null): RpcPayload {
     let result = new RpcPayload(null, "owned", [], []);
-    result.value = result.deepCopy(value, oldParent, "value", result, /*dupStubs=*/true, owner);
+    try {
+      result.value = result.deepCopy(value, oldParent, "value", result, /*dupStubs=*/true, owner);
+    } catch (err) {
+      // Without an owner, `value` belongs to the app (e.g. it came from a getter), and disposing the
+      // copy would cancel the app's own streams.
+      if (owner) result.dispose();
+      throw err;
+    }
     return result;
   }
 
@@ -1204,12 +1215,10 @@ export class RpcPayload {
         // buffer a copy of the whole body which would usually never be read.
         let stream = <ReadableStream>value;
         let hook: StubHook;
-        if (owner) {
-          if (owner.source === "owned") {
-            // The copy and `owner` would each cancel the stream when disposed, with no shared
-            // refcount. Fail rather than hand out a stream the other may already have cancelled.
-            throw new Error("Can't copy a ReadableStream.");
-          }
+        if (owner?.source === "owned") {
+          // The copy and `owner` share the stream, so it is only cancelled once both are disposed.
+          hook = streamImpl.createReadableStreamHook(stream, /*share=*/true);
+        } else if (owner) {
           hook = owner.getHookForReadableStream(stream, oldParent, dupStubs);
         } else {
           hook = streamImpl.createReadableStreamHook(stream);
@@ -1224,6 +1233,11 @@ export class RpcPayload {
       case "request": {
         let req = <Request>value;
         if (req.body) {
+          if (owner?.source === "owned") {
+            // `new Request(req)` locks `req.body` and transfers it to the copy, which would break
+            // the original Request's body.
+            throw new Error("Can't copy a Request with a body.");
+          }
           // Note "deep-copy" of a ReadableStream always returns the same stream, but we still
           // need to run it in order to handle refcounting / disposal properly.
           this.deepCopy(req.body, req, "body", req, dupStubs, owner);
@@ -1451,7 +1465,11 @@ export class RpcPayload {
 
       // Add disposer to result.
       if (result instanceof Object) {
-        if (!(Symbol.dispose in result)) {
+        let payloads = streamPayloads.get(result);
+        if (payloads) {
+          payloads.add(this);
+        } else if (!(Symbol.dispose in result)) {
+          if (result instanceof ReadableStream) payloads = new Set([this]);
           // We want the disposer to be non-enumerable as otherwise it gets in the way of things
           // like unit tests trying to deep-compare the result to an object.
           Object.defineProperty(result, Symbol.dispose, {
@@ -1462,11 +1480,12 @@ export class RpcPayload {
             //   I cannot reproduce this problem in Chrome 140.0.7339.127 nor in Node or workerd,
             //   so maybe it was a short-lived V8 bug or something. To be safe, though, we use
             //   `() => this.dispose()`, which seems to always work.
-            value: () => this.dispose(),
+            value: () => payloads ? payloads.forEach(p => p.dispose()) : this.dispose(),
             writable: true,
             enumerable: false,
             configurable: true,
           });
+          if (payloads) streamPayloads.set(result, payloads);
         }
       }
 
