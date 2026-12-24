@@ -1469,9 +1469,7 @@ export class RpcPayload {
         if (payloads) {
           payloads.add(this);
         } else if (!(Symbol.dispose in result)) {
-          if (result instanceof ReadableStream) {
-            payloads = new Set([this]);
-          }
+          if (result instanceof ReadableStream) payloads = new Set([this]);
           // We want the disposer to be non-enumerable as otherwise it gets in the way of things
           // like unit tests trying to deep-compare the result to an object.
           Object.defineProperty(result, Symbol.dispose, {
@@ -1487,9 +1485,7 @@ export class RpcPayload {
             enumerable: false,
             configurable: true,
           });
-          if (payloads) {
-            streamPayloads.set(result, payloads);
-          }
+          if (payloads) streamPayloads.set(result, payloads);
         }
       }
 
@@ -1502,8 +1498,6 @@ export class RpcPayload {
   }
 
   public dispose() {
-    streamPayloads.get(this.value as object)?.delete(this);
-
     if (this.source === "owned") {
       // Oh good, we can just run through them.
       this.hooks!.forEach(hook => hook.dispose());

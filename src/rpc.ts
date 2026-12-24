@@ -411,7 +411,6 @@ class RpcImportHook extends StubHook {
       this.canceled ??= Promise.withResolvers<never>();
       return Promise.race([entry.awaitResolution(this), this.canceled.promise]);
     }
-    this.canceled = undefined;  // it would keep every finished await alive
 
     if (entry.pulling && entry.localRefcount > 1) {
       // The app disposes the payload we return, which must not affect the other hooks.

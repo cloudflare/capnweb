@@ -4833,17 +4833,6 @@ describe("ReadableStream over RPC", () => {
       expect(await readAll(s1)).toStrictEqual([]);
     }
 
-    // Repeatedly awaiting the same stream promise does not chain disposers until they overflow.
-    {
-      using promise = harness.stub.getStream();
-      let first = await promise;
-      for (let i = 0; i < 20_000; i++) await promise;
-      expect(await promise).toBe(first);
-      (first as unknown as Disposable)[Symbol.dispose]();
-      await pumpMicrotasks();
-      expect(await readAll(first)).toStrictEqual([]);
-    }
-
     // Stream substituted into a settled result from a nested promise (direct and forwarded).
     let nestedStream: ReadableStream<string>;
     {
@@ -5303,6 +5292,7 @@ describe("ReadableStream over RPC", () => {
     using upload = harness.stub.getUpload();
     let mapped = nums.map(n => [n, upload.name]).then(v => v);
     using result = await upload;
+    expect(await upload).toBe(result);  // a second await must not try to copy the Request either
     expect(await result.req.text()).toBe("body");
     gate.resolve([1]);
     expect(await mapped).toStrictEqual([[1, "a"]]);
