@@ -52,6 +52,10 @@ class CounterFactory extends RpcTarget {
     return {stub: new NativeRpcStub(new NativeCounter())};
   }
 
+  get newCounter() {
+    return new NativeRpcStub(new NativeCounter());
+  }
+
   getJs() {
     return new RpcStub(new JsCounter());
   }
@@ -276,6 +280,58 @@ describe("workerd compatibility", () => {
     }
   })
 
+  it("reads a returned native property only once", async () => {
+    let factory = new NativeRpcStub(new CounterFactory());
+    let counter = new RpcStub(() => factory.newCounter)();
+    expect(await Promise.all([counter.increment(), counter.increment()])).toStrictEqual([1, 2]);
+  })
+
+  // In the next tests, `factory` wraps a native stub, so calls on it return native promises.
+
+  it("reads a property of a pending native promise as an independent copy", async () => {
+    let factory = new RpcStub(new NativeRpcStub(new CounterFactory()));
+    let obj = factory.getNativeEmbedded();
+    let [stub1, stub2] = await Promise.all([obj.stub, obj.stub]);
+    stub1[Symbol.dispose]();
+    expect(await stub2.increment()).toBe(1);
+  })
+
+  it("keeps calls on a pending native promise in order", async () => {
+    let factory = new RpcStub(new NativeRpcStub(new CounterFactory()));
+
+    // A call can't overtake an earlier map().
+    {
+      let counter = factory.getNative();
+      expect(await Promise.all([counter.map(c => c.increment()), counter.increment()]))
+          .toStrictEqual([1, 2]);
+    }
+
+    // A call can't overtake an earlier call whose argument settles before `counter` does.
+    {
+      let counter = factory.getNative();
+      let amount = new RpcStub(new JsCounter()).increment(5);
+      expect(await Promise.all([counter.increment(amount), counter.increment(1)]))
+          .toStrictEqual([5, 6]);
+    }
+  })
+
+  it("can call through a numeric key in the result of a pending native promise", async () => {
+    let getRooms = new RpcStub(new NativeRpcStub(() => ({"42": new NativeCounter()})));
+    expect(await getRooms()["42"].increment()).toBe(1);
+  })
+
+  it("reports the rejection of a native promise only through the pipelined call", async () => {
+    let factory = new RpcStub(new NativeRpcStub(new CounterFactory()));
+    let unhandled: unknown[] = [];
+    let listener = (event: PromiseRejectionEvent) => { unhandled.push(event.reason); };
+    addEventListener("unhandledrejection", listener);
+    await expect(factory.getBroken().increment()).rejects.toThrow("test error");
+    // Unhandled rejections are reported once the microtask queue drains.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    removeEventListener("unhandledrejection", listener);
+    expect(unhandled).toStrictEqual([]);
+  })
+
   it("can wrap a ServiceStub in an RpcStub", async () => {
     let result = await new RpcStub((<any>env).testServer).greet("World");
     expect(result).toBe("Hello, World!");
@@ -291,6 +347,7 @@ interface TestDo extends DurableObject {
   setValue(val: any): void;
   getValue(): any;
   callCounter(callback: { increment(): Promise<number> }): Promise<number>;
+  writeTo(stream: WritableStream, text: string): Promise<void>;
 
   subscribe(callback: (s: string) => void): void;
   notify(value: string): void;
@@ -298,6 +355,8 @@ interface TestDo extends DurableObject {
 
 interface WorkerdTestTarget extends TestTarget {
   getDurableObject(name: string): DurableObjectStub<TestDo>;
+  getWatchedTarget(): Promise<TestTarget>;
+  getWatchedEvents<T>(result: T): {events: string[], result: T};
 }
 
 describe("workerd RPC server", () => {
@@ -345,6 +404,32 @@ describe("workerd RPC server", () => {
       expect(receivedValue).toBe("hello");
     }
 
+  })
+
+  it("pipelines calls through a pending Durable Object call", async () => {
+    // The server receives a batch all at once, before the Durable Object can reply.
+    let cap = newHttpBatchRpcSession<WorkerdTestTarget>(
+        new Request("http://foo", {fetcher: (<Env>env).testServer}));
+    let result = cap.getWatchedTarget().makeCounter(2).increment(3);
+    expect(await cap.getWatchedEvents(result))
+        .toStrictEqual({events: ["makeCounter", "increment", "target returned"], result: 5});
+  })
+
+  it("disposes arguments once a Durable Object call completes", async () => {
+    let resp = await (<Env>env).testServer.fetch("http://foo", {headers: {Upgrade: "websocket"}});
+    resp.webSocket!.accept();
+    let cap = newWebSocketRpcSession<WorkerdTestTarget>(resp.webSocket!);
+
+    // Disposing the stream before the Durable Object has written to it would abort it.
+    let {readable, writable} = new TransformStream();
+    let text = new Response(readable).text();
+    await cap.getDurableObject("stream").writeTo(writable, "hello");
+    expect(await text).toBe("hello");
+
+    let disposed = Promise.withResolvers<void>();
+    let counter = Object.assign(new JsCounter(), {[Symbol.dispose]: disposed.resolve});
+    await cap.getDurableObject("counter").callCounter(counter);
+    await disposed.promise;
   })
 
   it("forwards capnweb-validate callback stubs to Durable Objects", async () => {
