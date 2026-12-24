@@ -27,14 +27,14 @@ export class Counter extends RpcTarget {
   }
 }
 
-// Wraps a native promise to record in `calls` the methods called on it, and on their results.
-function watchCalls(promise, calls) {
+// Wraps a native promise to record in `events` the methods called on it, and on their results.
+function watchCalls(promise, events) {
   return new Proxy(promise, {
     get(target, name) {
       if (name === "then") return target.then.bind(target);
       return (...args) => {
-        calls.push(name);
-        return watchCalls(target[name](...args), calls);
+        events.push(name);
+        return watchCalls(target[name](...args), events);
       };
     }
   });
@@ -102,13 +102,15 @@ export class TestTarget extends RpcTarget {
   }
 
   getWatchedTarget() {
-    this.calls = [];
-    return watchCalls(this.env.TEST_DO.getByName("watched").getTestTarget(), this.calls);
+    this.events = [];
+    let target = this.env.TEST_DO.getByName("watched").getTestTarget();
+    target.then(() => this.events.push("target returned"));
+    return watchCalls(target, this.events);
   }
 
   // The caller passes a promise for `result`, so this runs once that has resolved.
-  getWatchedCalls(result) {
-    return {calls: this.calls, result};
+  getWatchedEvents(result) {
+    return {events: this.events, result};
   }
 }
 
