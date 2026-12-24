@@ -356,7 +356,7 @@ interface TestDo extends DurableObject {
 interface WorkerdTestTarget extends TestTarget {
   getDurableObject(name: string): DurableObjectStub<TestDo>;
   getWatchedTarget(): Promise<TestTarget>;
-  getWatchedCalls<T>(result: T): {calls: string[], result: T};
+  getWatchedEvents<T>(result: T): {events: string[], result: T};
 }
 
 describe("workerd RPC server", () => {
@@ -411,8 +411,8 @@ describe("workerd RPC server", () => {
     let cap = newHttpBatchRpcSession<WorkerdTestTarget>(
         new Request("http://foo", {fetcher: (<Env>env).testServer}));
     let result = cap.getWatchedTarget().makeCounter(2).increment(3);
-    expect(await cap.getWatchedCalls(result))
-        .toStrictEqual({calls: ["makeCounter", "increment"], result: 5});
+    expect(await cap.getWatchedEvents(result))
+        .toStrictEqual({events: ["makeCounter", "increment", "target returned"], result: 5});
   })
 
   it("disposes arguments once a Durable Object call completes", async () => {
