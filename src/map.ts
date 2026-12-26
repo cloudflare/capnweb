@@ -22,12 +22,15 @@ class MapBuilder implements Exporter {
 
   private instructions: MapInstruction[] = [];
 
+  // True while serializing the callback's return value.
+  private inOutput = false;
+
   constructor(subject: StubHook, path: PropertyPath) {
     if (currentMapBuilder) {
       this.context = {
         parent: currentMapBuilder,
         captures: [],
-        subject: currentMapBuilder.capture(subject),
+        subject: currentMapBuilder.capture(subject.dup()),
         path
       };
     } else {
@@ -52,8 +55,12 @@ class MapBuilder implements Exporter {
 
   makeOutput(result: RpcPayload): StubHook {
     let devalued: unknown;
+    this.inOutput = true;
     try {
       devalued = Devaluator.devaluate(result.value, undefined, this, result);
+    } catch (err) {
+      this.disposeCaptures();
+      throw err;
     } finally {
       result.dispose();
     }
@@ -91,6 +98,7 @@ class MapBuilder implements Exporter {
     return new MapVariableHook(this, this.instructions.length);
   }
 
+  // Captures `hook` for use by the instructions, taking ownership of it.
   capture(hook: StubHook): number {
     if (hook instanceof MapVariableHook && hook.mapper === this) {
       // Oh, this is already our own hook.
@@ -112,6 +120,30 @@ class MapBuilder implements Exporter {
       this.captureMap.set(hook, result);
     }
     return result;
+  }
+
+  // Makes the capture at `idx` a dup if it is `hook` itself, so that `hook` can be disposed.
+  private replaceWithDup(idx: number, hook: StubHook) {
+    // A non-negative index is a variable, which doesn't need to be disposed.
+    if (idx >= 0) return;
+
+    let captures = this.context.captures;
+    if (this.context.parent) {
+      this.context.parent.replaceWithDup(<number>captures[-idx - 1], hook);
+    } else if (captures[-idx - 1] === hook) {
+      captures[-idx - 1] = hook.dup();
+    }
+  }
+
+  // Release the captures if they'll never be passed to the subject's map(). A nested builder has
+  // nothing to release, since the outermost builder holds the captures for all of them.
+  disposeCaptures() {
+    if (!this.context.parent) {
+      for (let cap of this.context.captures) {
+        cap.dispose();
+      }
+      this.context.captures = [];
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -138,7 +170,13 @@ class MapBuilder implements Exporter {
     return this.exportStub(hook);
   }
   getImport(hook: StubHook): ImportId | undefined {
-    return this.capture(hook);
+    let idx = this.capture(hook);
+    if (this.inOutput) {
+      // makeOutput() disposes the return value once it's serialized, which is before the captures
+      // are sent.
+      this.replaceWithDup(idx, hook);
+    }
+    return idx;
   }
 
   unexport(ids: Array<ExportId>): void {
@@ -161,6 +199,9 @@ mapImpl.sendMap = (hook: StubHook, path: PropertyPath, func: (promise: RpcPromis
     result = RpcPayload.fromAppReturn(withCallInterceptor(builder.pushCall.bind(builder), () => {
       return func(new RpcPromise(builder.makeInput(), []));
     }));
+  } catch (err) {
+    builder.disposeCaptures();
+    throw err;
   } finally {
     builder.unregister();
   }
