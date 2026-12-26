@@ -918,9 +918,11 @@ class RpcSessionImpl implements Importer, Exporter {
     // always deferred to a microtask, so abortReason cannot become set partway through this loop.
     // (Don't add a dispose() rollback here: exportStub() stores the hook itself, not a dup, in
     // the export table, so disposing exported captures would corrupt the table.)
+    let citedImports: StubHook[] = [];
     let devaluedCaptures = captures.map(hook => {
       let importId = this.getImport(hook);
       if (importId !== undefined) {
+        citedImports.push(hook);
         return ["import", importId];
       } else {
         return ["export", this.exportStub(hook)];
@@ -930,6 +932,12 @@ class RpcSessionImpl implements Importer, Exporter {
     let value = ["remap", id, path, devaluedCaptures, instructions];
 
     this.send(["push", value]);
+
+    // We own the captures. The export table now holds the exported ones, but for the rest the
+    // message only cites their import IDs. As in sendCall(), dispose them once it is sent.
+    for (let hook of citedImports) {
+      hook.dispose();
+    }
 
     let entry = new ImportTableEntry(this, this.imports.length, false);
     this.imports.push(entry);
