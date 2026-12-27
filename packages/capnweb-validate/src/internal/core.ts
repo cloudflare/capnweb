@@ -24,6 +24,12 @@ type RuntimeShape =
 
 const VALIDATOR_SHAPE = Symbol("capnweb-validate.validatorShape");
 
+type InternalValidator = ((
+  value: unknown,
+  path: PropertyPath,
+  probe?: boolean
+) => boolean | void) & { [VALIDATOR_SHAPE]?: RuntimeShape };
+
 export type Validator = ((
   value: unknown,
   path: PropertyPath
@@ -239,13 +245,39 @@ export type ValidatedStub<T> = MaybeCallableStub<T> &
         StubBase<T>
     : StubBase<T>);
 
-function fail(path: PropertyPath, expected: string, value: unknown): never {
+const PROBE_MISMATCH = Symbol("capnweb-validate.probeMismatch");
+let unionProbeDepth = 0;
+
+function fail(
+  path: PropertyPath,
+  expected: string,
+  value: unknown,
+  probe?: boolean
+): false {
+  if (probe) return false;
+  if (unionProbeDepth > 0) throw PROBE_MISMATCH;
   let actual = describe(value);
   throw newValidationTypeError(
     `capnweb-validate: at ${formatPath(
       path
     )}: expected ${expected}, got ${actual}`
   );
+}
+
+function probeBranch(
+  branch: Validator,
+  value: unknown,
+  path: PropertyPath
+): boolean {
+  unionProbeDepth++;
+  try {
+    return (branch as InternalValidator)(value, path, true) !== false;
+  } catch (err) {
+    if (err === PROBE_MISMATCH || isValidationTypeError(err)) return false;
+    throw err;
+  } finally {
+    unionProbeDepth--;
+  }
 }
 
 function describe(value: unknown): string {
@@ -262,9 +294,13 @@ function formatPath(path: PropertyPath): string {
     .replace(/^\./, "");
 }
 
-function withShape(validator: Validator, shape: RuntimeShape): Validator {
+function withShape(validator: InternalValidator, shape: RuntimeShape): Validator {
   Object.defineProperty(validator, VALIDATOR_SHAPE, { value: shape });
-  return validator;
+  return validator as Validator;
+}
+
+function leaf(validator: InternalValidator): Validator {
+  return validator as Validator;
 }
 
 function shapeOf(validator: Validator): RuntimeShape | undefined {
@@ -273,49 +309,51 @@ function shapeOf(validator: Validator): RuntimeShape | undefined {
 
 function validateStubBrand(
   value: unknown,
-  path: PropertyPath
-): void {
+  path: PropertyPath,
+  probe?: boolean
+): boolean | void {
   let valueType = typeof value;
   if (
     value === null ||
     (valueType !== "object" && valueType !== "function") ||
     typeof (value as Record<string, unknown>).dup !== "function"
   ) {
-    fail(path, "stub", value);
+    return fail(path, "stub", value, probe);
   }
 }
 
 /** Validator primitives. The transform emits references like `v.string`, `v.array(v.string)` when building service validators. */
 export const v = {
-  string(value: unknown, path: PropertyPath): void {
-    if (typeof value !== "string") fail(path, "string", value);
-  },
-  number(value: unknown, path: PropertyPath): void {
-    if (typeof value !== "number") fail(path, "number", value);
-  },
-  boolean(value: unknown, path: PropertyPath): void {
-    if (typeof value !== "boolean") fail(path, "boolean", value);
-  },
-  bigint(value: unknown, path: PropertyPath): void {
-    if (typeof value !== "bigint") fail(path, "bigint", value);
-  },
-  null_(value: unknown, path: PropertyPath): void {
-    if (value !== null) fail(path, "null", value);
-  },
-  undefined_(value: unknown, path: PropertyPath): void {
-    if (value !== undefined) fail(path, "undefined", value);
-  },
+  string: leaf((value, path, probe) => {
+    if (typeof value !== "string") return fail(path, "string", value, probe);
+  }),
+  number: leaf((value, path, probe) => {
+    if (typeof value !== "number") return fail(path, "number", value, probe);
+  }),
+  boolean: leaf((value, path, probe) => {
+    if (typeof value !== "boolean") return fail(path, "boolean", value, probe);
+  }),
+  bigint: leaf((value, path, probe) => {
+    if (typeof value !== "bigint") return fail(path, "bigint", value, probe);
+  }),
+  null_: leaf((value, path, probe) => {
+    if (value !== null) return fail(path, "null", value, probe);
+  }),
+  undefined_: leaf((value, path, probe) => {
+    if (value !== undefined) return fail(path, "undefined", value, probe);
+  }),
   any(_value: unknown, _path: PropertyPath): void {
     // any / unknown / void, permissive on purpose.
   },
   array(elem: Validator): Validator {
     return withShape(
-      (value, path) => {
-        if (!Array.isArray(value)) fail(path, "array", value);
+      (value, path, probe) => {
+        if (!Array.isArray(value)) return fail(path, "array", value, probe);
         if (path.length >= MAX_VALIDATION_DEPTH)
-          fail(path, `a value nested at most ${MAX_VALIDATION_DEPTH} levels deep`, value);
+          return fail(path, `a value nested at most ${MAX_VALIDATION_DEPTH} levels deep`, value, probe);
         for (let i = 0; i < value.length; i++) {
-          elem(value[i], [...path, i]);
+          if ((elem as InternalValidator)(value[i], [...path, i], probe) === false)
+            return false;
         }
       },
       { kind: "array", element: elem }
@@ -323,14 +361,16 @@ export const v = {
   },
   map(keyValidator: Validator, valueValidator: Validator): Validator {
     return withShape(
-      (value, path) => {
-        if (!(value instanceof Map)) fail(path, "Map", value);
+      (value, path, probe) => {
+        if (!(value instanceof Map)) return fail(path, "Map", value, probe);
         if (path.length >= MAX_VALIDATION_DEPTH)
-          fail(path, `a value nested at most ${MAX_VALIDATION_DEPTH} levels deep`, value);
+          return fail(path, `a value nested at most ${MAX_VALIDATION_DEPTH} levels deep`, value, probe);
         let i = 0;
         for (let [key, entryValue] of value) {
-          keyValidator(key, [...path, i, "key"]);
-          valueValidator(entryValue, [...path, i, "value"]);
+          if ((keyValidator as InternalValidator)(key, [...path, i, "key"], probe) === false)
+            return false;
+          if ((valueValidator as InternalValidator)(entryValue, [...path, i, "value"], probe) === false)
+            return false;
           i++;
         }
       },
@@ -339,13 +379,14 @@ export const v = {
   },
   set(elem: Validator): Validator {
     return withShape(
-      (value, path) => {
-        if (!(value instanceof Set)) fail(path, "Set", value);
+      (value, path, probe) => {
+        if (!(value instanceof Set)) return fail(path, "Set", value, probe);
         if (path.length >= MAX_VALIDATION_DEPTH)
-          fail(path, `a value nested at most ${MAX_VALIDATION_DEPTH} levels deep`, value);
+          return fail(path, `a value nested at most ${MAX_VALIDATION_DEPTH} levels deep`, value, probe);
         let i = 0;
         for (let elemValue of value) {
-          elem(elemValue, [...path, i]);
+          if ((elem as InternalValidator)(elemValue, [...path, i], probe) === false)
+            return false;
           i++;
         }
       },
@@ -363,18 +404,19 @@ export const v = {
     else if (minLength !== elements.length)
       label = `tuple(${minLength}..${elements.length})`;
     return withShape(
-      (value, path) => {
-        if (!Array.isArray(value)) fail(path, "tuple", value);
+      (value, path, probe) => {
+        if (!Array.isArray(value)) return fail(path, "tuple", value, probe);
         if (
           value.length < minLength ||
           (!rest && value.length > elements.length)
         )
-          fail(path, label, value);
+          return fail(path, label, value, probe);
         if (path.length >= MAX_VALIDATION_DEPTH)
-          fail(path, `a value nested at most ${MAX_VALIDATION_DEPTH} levels deep`, value);
+          return fail(path, `a value nested at most ${MAX_VALIDATION_DEPTH} levels deep`, value, probe);
         for (let i = 0; i < value.length; i++) {
           let elem = i < elements.length ? elements[i]! : rest;
-          if (elem) elem(value[i], [...path, i]);
+          if (elem && (elem as InternalValidator)(value[i], [...path, i], probe) === false)
+            return false;
         }
       },
       rest ? { kind: "tuple", elements, rest } : { kind: "tuple", elements }
@@ -389,23 +431,28 @@ export const v = {
     let keys = Object.keys(shape);
     let fixed = new Set(keys);
     return withShape(
-      (value, path) => {
+      (value, path, probe) => {
         if (
           value === null ||
           typeof value !== "object" ||
           Object.getPrototypeOf(value) !== Object.prototype
         ) {
-          fail(path, label, value);
+          return fail(path, label, value, probe);
         }
         if (path.length >= MAX_VALIDATION_DEPTH)
-          fail(path, `a value nested at most ${MAX_VALIDATION_DEPTH} levels deep`, value);
+          return fail(path, `a value nested at most ${MAX_VALIDATION_DEPTH} levels deep`, value, probe);
         let rec = value as Record<string, unknown>;
         for (let key of keys) {
-          shape[key]!(rec[key], [...path, key]);
+          if ((shape[key]! as InternalValidator)(rec[key], [...path, key], probe) === false)
+            return false;
         }
         if (index) {
           for (let key of Object.keys(rec)) {
-            if (!fixed.has(key)) index(rec[key], [...path, key]);
+            if (
+              !fixed.has(key) &&
+              (index as InternalValidator)(rec[key], [...path, key], probe) === false
+            )
+              return false;
           }
         }
       },
@@ -415,16 +462,11 @@ export const v = {
   union(branches: Validator[], name?: string): Validator {
     let label = name ?? "union";
     return withShape(
-      (value, path) => {
+      (value, path, probe) => {
         for (let branch of branches) {
-          try {
-            branch(value, path);
-            return;
-          } catch (err) {
-            if (!isValidationTypeError(err)) throw err;
-          }
+          if (probeBranch(branch, value, path)) return;
         }
-        fail(path, label, value);
+        return fail(path, label, value, probe);
       },
       { kind: "union", branches }
     );
@@ -434,18 +476,18 @@ export const v = {
     label?: string
   ): Validator {
     let display = label ?? JSON.stringify(expected);
-    return (value, path) => {
-      if (value !== expected) fail(path, display, value);
-    };
+    return leaf((value, path, probe) => {
+      if (value !== expected) return fail(path, display, value, probe);
+    });
   },
   lazy(thunk: () => Validator): Validator {
     let inner: Validator | undefined;
+    let resolve = (): Validator => (inner ??= thunk());
     return withShape(
-      (value, path) => {
-        inner ??= thunk();
-        inner(value, path);
+      (value, path, probe) => {
+        return (resolve() as InternalValidator)(value, path, probe);
       },
-      { kind: "lazy", thunk }
+      { kind: "lazy", thunk: resolve }
     );
   },
   // ---- Built-in pass-by-value brands. Constructors are looked up lazily so a
@@ -468,28 +510,28 @@ export const v = {
   typedArray(name: string): Validator {
     return arrayBufferViewBrand(name);
   },
-  bytes(value: unknown, path: PropertyPath): void {
+  bytes: leaf((value, path, probe) => {
     if (!(value instanceof Uint8Array)) {
-      fail(path, "Uint8Array", value);
+      return fail(path, "Uint8Array", value, probe);
     }
-    rejectSharedArrayBufferBacking(value, path, "Uint8Array");
-  },
-  error(value: unknown, path: PropertyPath): void {
-    if (!(value instanceof Error)) fail(path, "Error", value);
-  },
-  func(value: unknown, path: PropertyPath): void {
-    if (typeof value !== "function") fail(path, "function", value);
-  },
+    return rejectSharedArrayBufferBacking(value, path, "Uint8Array", probe);
+  }),
+  error: leaf((value, path, probe) => {
+    if (!(value instanceof Error)) return fail(path, "Error", value, probe);
+  }),
+  func: leaf((value, path, probe) => {
+    if (typeof value !== "function") return fail(path, "function", value, probe);
+  }),
   stub: withShape(
-    function stub(value: unknown, path: PropertyPath): void {
-      validateStubBrand(value, path);
+    function stub(value: unknown, path: PropertyPath, probe?: boolean): boolean | void {
+      return validateStubBrand(value, path, probe);
     },
     { kind: "stub" }
   ),
   stubOf(service: ServiceValidator): Validator {
     return withShape(
-      function stubOf(value: unknown, path: PropertyPath): void {
-        validateStubBrand(value, path);
+      function stubOf(value: unknown, path: PropertyPath, probe?: boolean): boolean | void {
+        return validateStubBrand(value, path, probe);
       },
       { kind: "stub", service }
     );
@@ -497,7 +539,7 @@ export const v = {
 };
 
 function exactBrand(name: string): Validator {
-  return (value, path) => {
+  return leaf((value, path, probe) => {
     let ctor = (globalThis as Record<string, unknown>)[name] as
       | { prototype: unknown }
       | undefined;
@@ -507,42 +549,44 @@ function exactBrand(name: string): Validator {
       typeof ctor !== "function" ||
       Object.getPrototypeOf(value) !== ctor.prototype
     ) {
-      fail(path, name, value);
+      return fail(path, name, value, probe);
     }
-  };
+  });
 }
 
 function instanceBrand(name: string): Validator {
-  return (value, path) => {
+  return leaf((value, path, probe) => {
     let ctor = (globalThis as Record<string, unknown>)[name];
     if (typeof ctor !== "function" || !(value instanceof ctor)) {
-      fail(path, name, value);
+      return fail(path, name, value, probe);
     }
-  };
+  });
 }
 
 function arrayBufferViewBrand(name: string): Validator {
-  return (value, path) => {
+  return leaf((value, path, probe) => {
     let ctor = (globalThis as Record<string, unknown>)[name];
     if (typeof ctor !== "function" || !(value instanceof ctor)) {
-      fail(path, name, value);
+      return fail(path, name, value, probe);
     }
-    rejectSharedArrayBufferBacking(
+    return rejectSharedArrayBufferBacking(
       value as { buffer?: unknown },
       path,
-      name
+      name,
+      probe
     );
-  };
+  });
 }
 
 function rejectSharedArrayBufferBacking(
   value: { buffer?: unknown },
   path: PropertyPath,
-  name: string
-): void {
+  name: string,
+  probe?: boolean
+): boolean | void {
   let ctor = (globalThis as Record<string, unknown>).SharedArrayBuffer;
   if (typeof ctor === "function" && value.buffer instanceof ctor) {
-    fail(path, `${name} backed by ArrayBuffer`, value);
+    return fail(path, `${name} backed by ArrayBuffer`, value, probe);
   }
 }
 
@@ -828,6 +872,106 @@ function validateResolvedValue(
   return wrapResolvedValue(value, validator, path, side);
 }
 
+const mayHoldStubsCache = new WeakMap<Validator, boolean>();
+
+// Reachability of any wrappable stub (`v.stubOf(service)`) in a validator graph.
+// Uses Tarjan's SCC so mutually recursive `v.lazy` cycles cannot cache `false`
+// for a node whose cycle reaches a stub through another member.
+function mayHoldStubs(root: Validator): boolean {
+  let cached = mayHoldStubsCache.get(root);
+  if (cached !== undefined) return cached;
+
+  let nextIndex = 0;
+  let indices = new Map<Validator, number>();
+  let lowlinks = new Map<Validator, number>();
+  let onStack = new Set<Validator>();
+  let stack: Validator[] = [];
+
+  function visit(validator: Validator): boolean {
+    let known = mayHoldStubsCache.get(validator);
+    if (known !== undefined) return known;
+
+    let shape = shapeOf(validator);
+    if (!shape) {
+      mayHoldStubsCache.set(validator, false);
+      return false;
+    }
+    if (shape.kind === "stub") {
+      let holds = shape.service !== undefined;
+      mayHoldStubsCache.set(validator, holds);
+      return holds;
+    }
+
+    let idx = nextIndex++;
+    indices.set(validator, idx);
+    lowlinks.set(validator, idx);
+    stack.push(validator);
+    onStack.add(validator);
+
+    let hasStub = false;
+    let checkChild = (child: Validator): void => {
+      let childKnown = mayHoldStubsCache.get(child);
+      if (childKnown !== undefined) {
+        if (childKnown) hasStub = true;
+        return;
+      }
+      let childIdx = indices.get(child);
+      if (childIdx === undefined) {
+        if (visit(child)) hasStub = true;
+        let childLow = lowlinks.get(child);
+        if (childLow !== undefined && childLow < lowlinks.get(validator)!) {
+          lowlinks.set(validator, childLow);
+        }
+      } else if (onStack.has(child)) {
+        if (childIdx < lowlinks.get(validator)!) {
+          lowlinks.set(validator, childIdx);
+        }
+      }
+    };
+
+    switch (shape.kind) {
+      case "array":
+      case "set":
+        checkChild(shape.element);
+        break;
+      case "map":
+        checkChild(shape.key);
+        checkChild(shape.value);
+        break;
+      case "tuple":
+        for (let elem of shape.elements) checkChild(elem);
+        if (shape.rest) checkChild(shape.rest);
+        break;
+      case "object":
+        for (let prop of Object.values(shape.properties)) checkChild(prop);
+        if (shape.index) checkChild(shape.index);
+        break;
+      case "union":
+        for (let branch of shape.branches) checkChild(branch);
+        break;
+      case "lazy":
+        checkChild(shape.thunk());
+        break;
+      default: {
+        let _exhaustive: never = shape;
+        return Boolean(_exhaustive);
+      }
+    }
+
+    if (lowlinks.get(validator) === idx) {
+      while (true) {
+        let node = stack.pop()!;
+        onStack.delete(node);
+        mayHoldStubsCache.set(node, hasStub);
+        if (node === validator) break;
+      }
+    }
+    return hasStub;
+  }
+
+  return visit(root);
+}
+
 function wrapResolvedValue(
   value: unknown,
   validator: Validator,
@@ -835,24 +979,26 @@ function wrapResolvedValue(
   side: WrapSide,
   wrapStubs = true
 ): unknown {
-  if (path.length >= MAX_VALIDATION_DEPTH) return value;
+  if (!wrapStubs || path.length >= MAX_VALIDATION_DEPTH) return value;
+  if (!mayHoldStubs(validator)) return value;
   let shape = shapeOf(validator);
   if (!shape) return value;
   if (shape.kind === "lazy")
     return wrapResolvedValue(value, shape.thunk(), path, side, wrapStubs);
   if (shape.kind === "union") {
-    for (let branch of shape.branches) {
-      try {
-        branch(value, path);
+    let last = shape.branches.length - 1;
+    for (let i = 0; i <= last; i++) {
+      let branch = shape.branches[i]!;
+      // On the client side, `value` already passed the union validator, so if
+      // every earlier branch failed, the last branch is guaranteed to match
+      // without re-validating its subtree.
+      if ((i === last && side === "client") || probeBranch(branch, value, path)) {
         return wrapResolvedValue(value, branch, path, side, wrapStubs);
-      } catch (err) {
-        if (!isValidationTypeError(err)) throw err;
       }
     }
     return value;
   }
   if (shape.kind === "stub") {
-    if (!wrapStubs) return value;
     if (!shape.service) return value;
     let valueType = typeof value;
     if (value === null || (valueType !== "object" && valueType !== "function"))
@@ -878,7 +1024,7 @@ function wrapResolvedValue(
         shape.kind === "array"
           ? shape.element
           : (shape.elements[i] ?? shape.rest);
-      if (!elemValidator) continue;
+      if (!elemValidator || !mayHoldStubs(elemValidator)) continue;
       let wrapped = wrapResolvedValue(
         value[i],
         elemValidator,
@@ -896,24 +1042,24 @@ function wrapResolvedValue(
   }
   if (shape.kind === "map") {
     if (!(value instanceof Map)) return value;
+    let wrapKey = mayHoldStubs(shape.key);
+    let wrapValue = mayHoldStubs(shape.value);
     let entries = [...value.entries()];
     let next: Map<unknown, unknown> | undefined;
     for (let i = 0; i < entries.length; i++) {
       let [key, entryValue] = entries[i]!;
-      let wrappedKey = wrapResolvedValue(
-        key,
-        shape.key,
-        [...path, i, "key"],
-        side,
-        wrapStubs
-      );
-      let wrappedValue = wrapResolvedValue(
-        entryValue,
-        shape.value,
-        [...path, i, "value"],
-        side,
-        wrapStubs
-      );
+      let wrappedKey = wrapKey
+        ? wrapResolvedValue(key, shape.key, [...path, i, "key"], side, wrapStubs)
+        : key;
+      let wrappedValue = wrapValue
+        ? wrapResolvedValue(
+            entryValue,
+            shape.value,
+            [...path, i, "value"],
+            side,
+            wrapStubs
+          )
+        : entryValue;
       if (wrappedKey !== key || wrappedValue !== entryValue) {
         next ??= new Map(entries.slice(0, i));
         copyDisposeDescriptor(value, next);
@@ -949,6 +1095,7 @@ function wrapResolvedValue(
     let rec = value as Record<string, unknown>;
     let next: Record<string, unknown> | undefined;
     for (let [key, propValidator] of Object.entries(shape.properties)) {
+      if (!mayHoldStubs(propValidator)) continue;
       let wrapped = wrapResolvedValue(
         rec[key],
         propValidator,
@@ -965,7 +1112,7 @@ function wrapResolvedValue(
     // Index-signature / Record values: wrap each dynamic key not covered by a
     // fixed property, so stubs reached through `Record<string, Stub<T>>` are
     // wrapped and their pipelined calls validate.
-    if (shape.index) {
+    if (shape.index && mayHoldStubs(shape.index)) {
       for (let key of Object.keys(rec)) {
         if (own(shape.properties, key) !== undefined) continue;
         let wrapped = wrapResolvedValue(
