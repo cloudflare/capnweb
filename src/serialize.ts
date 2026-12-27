@@ -735,11 +735,14 @@ export class Devaluator {
           throw new Error("Can't serialize ReadableStream in this context.");
         }
 
-        let ws = <ReadableStream>value;
-        let hook = this.source.getHookForReadableStream(ws, parent);
+        let rs = <ReadableStream>value;
+        if (rs.locked) {
+          throw new TypeError("Cannot serialize a locked ReadableStream.");
+        }
+        let hook = this.source.getHookForReadableStream(rs, parent);
 
         // Create a pipe and start pumping the ReadableStream into it.
-        let importId = this.exporter.createPipe(ws, hook);
+        let importId = this.exporter.createPipe(rs, hook);
 
         return ["readable", importId];
       }

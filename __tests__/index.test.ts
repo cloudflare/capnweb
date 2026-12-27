@@ -4693,6 +4693,165 @@ describe("ReadableStream over RPC", () => {
     expect(await reader.read()).toEqual({ done: false, value: "chunk" });
     expect((await reader.read()).done).toBe(true);
   });
+
+  it("throws when sending a locked ReadableStream as an argument", async () => {
+    class StreamReceiver extends RpcTarget {
+      ping() { return "pong"; }
+      async receiveStream(stream: ReadableStream<string>) {
+        let chunks: string[] = [];
+        let reader = stream.getReader();
+        while (true) {
+          let { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value!);
+        }
+        return chunks;
+      }
+      receiveWithStub(target: RpcStub<Counter>, stream: ReadableStream<string>) {
+        return { target, stream };
+      }
+    }
+
+    await using harness = new TestHarness(new StreamReceiver());
+
+    let locked = new ReadableStream<string>({
+      start(controller) {
+        controller.enqueue("never-sent");
+        controller.close();
+      }
+    });
+    let reader = locked.getReader();
+
+    expect(() => harness.stub.receiveStream(locked)).toThrow(
+      new TypeError("Cannot serialize a locked ReadableStream.")
+    );
+
+    // Earlier exports in the same call must be rolled back cleanly.
+    let spy = disposalSpy();
+    let arg = new RpcStub(spy.target);
+    expect(() => harness.stub.receiveWithStub(arg as any, locked)).toThrow(
+      new TypeError("Cannot serialize a locked ReadableStream.")
+    );
+    arg[Symbol.dispose]();
+    expect(spy.wasDisposed()).toBe(true);
+
+    // Session stays healthy for subsequent RPC calls and normal streams.
+    expect(await harness.stub.ping()).toBe("pong");
+    reader.releaseLock();
+    expect(await harness.stub.receiveStream(locked)).toEqual(["never-sent"]);
+  });
+
+  it("throws when sending a locked ReadableStream in an object or array", async () => {
+    class StreamReceiver extends RpcTarget {
+      ping() { return "pong"; }
+      receiveObject(data: { stream: ReadableStream<string> }) {
+        return data;
+      }
+      receiveArray(streams: ReadableStream<string>[]) {
+        return streams;
+      }
+    }
+
+    await using harness = new TestHarness(new StreamReceiver());
+
+    let locked = new ReadableStream<string>({
+      start(controller) {
+        controller.enqueue("x");
+        controller.close();
+      }
+    });
+    let reader = locked.getReader();
+
+    expect(() => harness.stub.receiveObject({ stream: locked })).toThrow(
+      new TypeError("Cannot serialize a locked ReadableStream.")
+    );
+    expect(() => harness.stub.receiveArray([locked])).toThrow(
+      new TypeError("Cannot serialize a locked ReadableStream.")
+    );
+
+    expect(await harness.stub.ping()).toBe("pong");
+    reader.releaseLock();
+    await locked.cancel();
+  });
+
+  it("rejects when an RPC method returns a locked ReadableStream", async () => {
+    let reader: ReadableStreamDefaultReader<string> | undefined;
+
+    class StreamProvider extends RpcTarget {
+      ping() { return "pong"; }
+      getLockedStream(): ReadableStream<string> {
+        let stream = new ReadableStream<string>({
+          start(controller) {
+            controller.enqueue("locked");
+            controller.close();
+          }
+        });
+        reader = stream.getReader();
+        return stream;
+      }
+    }
+
+    await using harness = new TestHarness(new StreamProvider());
+
+    await expect(() => harness.stub.getLockedStream()).rejects.toThrow(
+      new TypeError("Cannot serialize a locked ReadableStream.")
+    );
+
+    // Session remains healthy after failed return serialization.
+    expect(await harness.stub.ping()).toBe("pong");
+    reader?.releaseLock();
+  });
+
+  it("propagates errors from an already-errored ReadableStream", async () => {
+    let stream = new ReadableStream<string>({
+      start(controller) {
+        controller.error(new Error("Already errored"));
+      }
+    });
+
+    class StreamReceiver extends RpcTarget {
+      async receiveStream(stream: ReadableStream<string>) {
+        let reader = stream.getReader();
+        try {
+          await reader.read();
+          return "no error";
+        } catch (err: any) {
+          return `error: ${err.message}`;
+        }
+      }
+    }
+
+    await using harness = new TestHarness(new StreamReceiver());
+    let result = await harness.stub.receiveStream(stream);
+    expect(result).toContain("Already errored");
+  });
+
+  it("aborts the remote stream if pipeTo rejects without aborting writable", async () => {
+    let stream = new ReadableStream<string>({
+      start(controller) {
+        controller.enqueue("chunk");
+        controller.close();
+      }
+    });
+    // Simulate a pipeTo() failure that rejects before acquiring/aborting the writable end.
+    stream.pipeTo = () => Promise.reject(new TypeError("pipeTo failed early"));
+
+    class StreamReceiver extends RpcTarget {
+      async receiveStream(stream: ReadableStream<string>) {
+        let reader = stream.getReader();
+        try {
+          await reader.read();
+          return "no error";
+        } catch (err: any) {
+          return `error: ${err.message}`;
+        }
+      }
+    }
+
+    await using harness = new TestHarness(new StreamReceiver());
+    let result = await harness.stub.receiveStream(stream);
+    expect(result).toContain("pipeTo failed early");
+  });
 });
 
 // =======================================================================================

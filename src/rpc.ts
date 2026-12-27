@@ -740,6 +740,10 @@ class RpcSessionImpl implements Importer, Exporter {
 
   createPipe(readable: ReadableStream, readableHook: StubHook): ImportId {
     if (this.abortReason) throw this.abortReason;
+    if (readable.locked) {
+      readableHook.dispose();
+      throw new TypeError("Cannot serialize a locked ReadableStream.");
+    }
 
     this.send(["pipe"]);
 
@@ -751,10 +755,11 @@ class RpcSessionImpl implements Importer, Exporter {
     // Create a proxy WritableStream from the import hook and pump the ReadableStream into it.
     let hook = new RpcImportHook(/*isPromise=*/false, entry);
     let writable = streamImpl.createWritableStreamFromHook(hook);
-    readable.pipeTo(writable).catch(() => {
-      // Errors are handled by the writable stream's error handling -- either the write fails
-      // and the writable side reports it, or the readable side errors and pipeTo aborts the
-      // writable side. Either way, the hook's disposal will handle cleanup.
+    readable.pipeTo(writable).catch(err => {
+      // If pipeTo() rejected without aborting `writable` (e.g. before acquiring locks), abort
+      // `writable` so the remote receiver errors instead of hanging on read(). If `writable` was
+      // already errored/aborted/closed by pipeTo(), abort() is a no-op.
+      writable.abort(err).catch(() => {});
     }).finally(() => readableHook.dispose());
 
     return importId;
