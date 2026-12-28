@@ -4331,6 +4331,32 @@ describe("ReadableStream over RPC", () => {
     expect(result).toContain("Stream failed");
   });
 
+  it("propagates a chunk that can't be serialized to the reader as an error", async () => {
+    let stream = new ReadableStream<any>({
+      start(controller) {
+        controller.enqueue("ok");
+        controller.enqueue(new NotSerializable(123));
+      }
+    });
+
+    class StreamReceiver extends RpcTarget {
+      async receiveStream(stream: ReadableStream<any>) {
+        let reader = stream.getReader();
+        let first = await reader.read();
+        try {
+          await reader.read();
+          return "no error";
+        } catch (err: any) {
+          return `${first.value}, then error: ${err.message}`;
+        }
+      }
+    }
+
+    await using harness = new TestHarness(new StreamReceiver());
+    expect(await harness.stub.receiveStream(stream))
+        .toBe("ok, then error: Cannot serialize value: NotSerializable(123)");
+  });
+
   it("handles many chunks", async () => {
     let count = 100;
     let stream = new ReadableStream<number>({

@@ -338,7 +338,16 @@ function createWritableStreamFromHook(hook: StubHook): WritableStream {
       }
 
       const payload = RpcPayload.fromAppParams([chunk]);
-      const { promise, size } = hook.stream(["write"], payload);
+      let sent: ReturnType<StubHook["stream"]>;
+      try {
+        sent = hook.stream(["write"], payload);
+      } catch (err) {
+        // The chunk couldn't be serialized. The stream machinery doesn't call abort() when write()
+        // itself fails, so tell the other end here or it would wait forever for more chunks.
+        this.abort!(err);
+        throw err;
+      }
+      const { promise, size } = sent;
 
       if (size === undefined) {
         // Local call — await the promise directly to serialize writes (no overlapping).
