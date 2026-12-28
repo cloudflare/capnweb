@@ -740,10 +740,18 @@ export class Devaluator {
         }
 
         let ws = <ReadableStream>value;
-        if (ws.locked || sentStreams.has(ws)) {
-          // A pipe would get nothing from it. The receiver's stream would hang, or end at once if
-          // an earlier pipe has finished, with no error on either side.
-          throw new TypeError("Can't send a ReadableStream that is locked or was already sent.");
+        // In either case below, a pipe would get nothing from the stream. The receiver's stream would
+        // hang, or end at once if an earlier pipe has finished, with no error on either side.
+        //
+        // Check `sentStreams` first: a stream that is still being sent is also locked.
+        if (sentStreams.has(ws)) {
+          throw new TypeError(
+              "Can't send a ReadableStream more than once. Use tee() before sending it, or create " +
+              "a new stream.");
+        }
+        if (ws.locked) {
+          throw new TypeError(
+              "Can't send a ReadableStream that is locked. Release its reader first.");
         }
         let hook = this.source.getHookForReadableStream(ws, parent);
 

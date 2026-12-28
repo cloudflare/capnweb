@@ -4703,7 +4703,8 @@ describe("ReadableStream over RPC", () => {
     let stream = new ReadableStream<string>();
     stream.getReader();
 
-    expect(() => harness.stub.receiveStream(stream)).toThrow("Can't send a ReadableStream");
+    expect(() => harness.stub.receiveStream(stream))
+        .toThrow("Can't send a ReadableStream that is locked");
   });
 
   it("refuses to send the same ReadableStream a second time", async () => {
@@ -4730,7 +4731,8 @@ describe("ReadableStream over RPC", () => {
     // A second receiver would get an empty stream, whichever session it is on.
     await pumpMicrotasks();
     expect(stream.locked).toBe(false);
-    expect(() => other.stub.receiveStream(stream)).toThrow("Can't send a ReadableStream");
+    expect(() => other.stub.receiveStream(stream))
+        .toThrow("Can't send a ReadableStream more than once");
   });
 
   it("refuses to deliver a result's ReadableStream a second time", async () => {
@@ -4754,7 +4756,8 @@ describe("ReadableStream over RPC", () => {
     let [result, second] = await Promise.allSettled([promise, promise.stream]);
 
     expect(second.status).toBe("rejected");
-    expect((second as PromiseRejectedResult).reason.message).toContain("Can't send a ReadableStream");
+    expect((second as PromiseRejectedResult).reason.message)
+        .toContain("Can't send a ReadableStream more than once");
 
     // The result's own stream is unaffected.
     let reader = (result as PromiseFulfilledResult<{stream: ReadableStream<string>}>).value
