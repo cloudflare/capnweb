@@ -1023,16 +1023,19 @@ class RpcSessionImpl implements Importer, Exporter {
 
   private async readLoop() {
     while (!this.abortReason) {
-      // Each receive needs its own abort promise so Promise.race() doesn't keep old reads.
-      let readCanceled = Promise.withResolvers<never>();
-      this.cancelReadLoop = readCanceled.reject;
-
+      // Race the receive against abort(). Each receive gets its own promise, so that a receive
+      // which never settles retains nothing once the session is aborted. (Promise.race() would
+      // do, but it allocates several times as much, and this runs for every message.)
+      let cancel: ((error: any) => void) | undefined;
       let raw: unknown;
 
       try {
-        raw = await Promise.race([this.transport.receive(), readCanceled.promise]);
+        raw = await new Promise<unknown>((resolve, reject) => {
+          this.cancelReadLoop = cancel = reject;
+          Promise.resolve(this.transport.receive()).then(resolve, reject);
+        });
       } finally {
-        if (this.cancelReadLoop === readCanceled.reject) {
+        if (this.cancelReadLoop === cancel) {
           this.cancelReadLoop = undefined;
         }
       }
