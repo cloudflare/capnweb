@@ -443,7 +443,10 @@ export class Devaluator {
           }
           b64 = btoa(binary);
         }
-        b64 = b64.replace(/=+$/, "");
+        // Not a regex: /=+$/ is tried at every position, so it scans the whole string.
+        if (b64.endsWith("=")) {
+          b64 = b64.slice(0, b64.endsWith("==") ? -2 : -1);
+        }
         return alternateTypeName === undefined ? ["bytes", b64] : ["bytes", b64, alternateTypeName];
       }
 
