@@ -17,18 +17,29 @@ class Api extends RpcTarget {
   async put(root: Node): Promise<void> {}
 }`;
 
-function nested(depth: number, kind: string): unknown {
-  let node: unknown = { id: "a", kind };
-  for (let i = 0; i < depth; i++) node = { id: "a", children: [node], kind };
+function nested(depth: number, kind: string, onRead?: () => void): unknown {
+  let node: unknown;
+  for (let i = 0; i <= depth; i++) {
+    node = {
+      get id() {
+        onRead?.();
+        return "a";
+      },
+      ...(node ? { children: [node] } : {}),
+      kind,
+    };
+  }
   return node;
 }
 
 describe("union validation cost", () => {
   it("rejects a deep mismatching tree without exponential backtracking", () => {
     const validator = argValidator(TREE);
-    const start = performance.now();
-    expect(accepts(validator, nested(20, "neither"))).toBe(false);
-    expect(performance.now() - start).toBeLessThan(1000);
+    let reads = 0;
+    const root = nested(10, "neither", () => reads++);
+    expect(accepts(validator, root)).toBe(false);
+    // Only the root is looked at: once per branch.
+    expect(reads).toBe(2);
   });
 
   it("still accepts and rejects the same values", () => {
