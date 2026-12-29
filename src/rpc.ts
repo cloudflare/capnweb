@@ -272,7 +272,13 @@ class ImportTableEntry {
           delete this.session.onBrokenCallbacks[index];
         }
       }
-      this.abort(new Error("RPC was canceled because the RpcPromise was disposed."));
+      if (this.activePull) {
+        this.abort(new Error("RPC was canceled because the RpcPromise was disposed."));
+      } else {
+        // No hook refers to this entry anymore, so only a pending pull could have observed the
+        // error. Don't build it: capturing its stack costs more than the rest of the disposal.
+        this.onBrokenRegistrations = undefined;
+      }
       this.sendRelease();
     }
   }
