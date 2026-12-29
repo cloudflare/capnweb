@@ -2,7 +2,7 @@
 // Licensed under the MIT license found in the LICENSE.txt file or at:
 //     https://opensource.org/license/mit
 
-import { StubHook, PropertyPath, RpcPayload, RpcStub, RpcPromise, withCallInterceptor, ErrorStubHook, mapImpl, PayloadStubHook, unwrapStubAndPath, unwrapStubNoProperties } from "./core.js";
+import { StubHook, PropertyPath, RpcPayload, RpcStub, RpcPromise, withCallInterceptor, ErrorStubHook, mapImpl, PayloadStubHook, unwrapStubAndPath, unwrapStubNoProperties, MapBudget } from "./core.js";
 import { Devaluator, Exporter, Importer, ExportId, ImportId, Evaluator, RpcLimits, DEFAULT_LIMITS } from "./serialize.js";
 
 let currentMapBuilder: MapBuilder | undefined;
@@ -70,7 +70,9 @@ class MapBuilder implements Exporter {
       );
       return new MapVariableHook(this.context.parent, this.context.parent.instructions.length);
     } else {
-      return this.context.subject.map(this.context.path, this.context.captures, this.instructions);
+      // Recorded locally, so there is no budget.
+      return this.context.subject.map(
+          this.context.path, this.context.captures, this.instructions, undefined);
     }
   }
 
@@ -214,7 +216,8 @@ class MapVariableHook extends StubHook {
     throwMapperBuilderUseError();
   }
 
-  map(path: PropertyPath, captures: StubHook[], instructions: unknown[]): StubHook {
+  map(path: PropertyPath, captures: StubHook[], instructions: unknown[],
+      budget: MapBudget | undefined): StubHook {
     // Can't be called; all map()s are intercepted. We still own the captures per the StubHook
     // contract.
     for (let cap of captures) {
@@ -242,8 +245,13 @@ class MapVariableHook extends StubHook {
 class MapApplicator implements Importer {
   private variables: StubHook[];
 
-  constructor(private captures: StubHook[], input: StubHook) {
+  constructor(private captures: StubHook[], input: StubHook,
+              private budget: MapBudget | undefined) {
     this.variables = [input];
+  }
+
+  getMapBudget(): MapBudget | undefined {
+    return this.budget;
   }
 
   dispose() {
@@ -312,12 +320,13 @@ class MapApplicator implements Importer {
 }
 
 function applyMapToElement(input: unknown, parent: object | undefined, owner: RpcPayload | null,
-                           captures: StubHook[], instructions: unknown[]): RpcPayload {
+                           captures: StubHook[], instructions: unknown[],
+                           budget: MapBudget | undefined): RpcPayload {
   // TODO(perf): I wonder if we could use .fromAppParams() instead of .deepCopyFrom()? It
   //   maybe wouldn't correctly handle the case of RpcTargets in the input, so we need a variant
   //   which takes an `owner`, which does add some complexity.
   let inputHook = new PayloadStubHook(RpcPayload.deepCopyFrom(input, parent, owner));
-  let mapper = new MapApplicator(captures, inputHook);
+  let mapper = new MapApplicator(captures, inputHook, budget);
   try {
     return mapper.apply(instructions);
   } finally {
@@ -326,7 +335,8 @@ function applyMapToElement(input: unknown, parent: object | undefined, owner: Rp
 }
 
 mapImpl.applyMap = (input: unknown, parent: object | undefined, owner: RpcPayload | null,
-                    captures: StubHook[], instructions: unknown[]) => {
+                    captures: StubHook[], instructions: unknown[],
+                    budget: MapBudget | undefined) => {
   try {
     let result: RpcPayload;
     if (input instanceof RpcPromise) {
@@ -334,10 +344,13 @@ mapImpl.applyMap = (input: unknown, parent: object | undefined, owner: RpcPayloa
       // then know if it would resolve to an array later.
       throw new Error("applyMap() can't be called on RpcPromise");
     } else if (input instanceof Array) {
+      // Charge for the whole array up front, so that a map which is too large fails before making
+      // any calls.
+      budget?.charge(input.length);
       let payloads: RpcPayload[] = [];
       try {
         for (let elem of input) {
-          payloads.push(applyMapToElement(elem, input, owner, captures, instructions));
+          payloads.push(applyMapToElement(elem, input, owner, captures, instructions, budget));
         }
       } catch (err) {
         for (let payload of payloads) {
@@ -350,7 +363,8 @@ mapImpl.applyMap = (input: unknown, parent: object | undefined, owner: RpcPayloa
     } else if (input === null || input === undefined) {
       result = RpcPayload.fromAppReturn(input);
     } else {
-      result = applyMapToElement(input, parent, owner, captures, instructions);
+      budget?.charge(1);
+      result = applyMapToElement(input, parent, owner, captures, instructions, budget);
     }
 
     // TODO(perf): We should probably return a hook that allows pipelining but whose pull() doesn't

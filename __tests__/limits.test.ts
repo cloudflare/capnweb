@@ -6,9 +6,9 @@
 // exhaustion (issue #184): bigint length cap, message nesting depth, and max message size. See
 // `RpcLimits` / `DEFAULT_LIMITS` in src/serialize.ts.
 
-import { expect, it, describe } from "vitest"
-import { deserialize, serialize, RpcSession, RpcTransport, RpcTarget, DEFAULT_LIMITS,
-         DEFAULT_MAX_DEPTH, type RpcLimits } from "../src/index.js"
+import { expect, it, describe, vi } from "vitest"
+import { deserialize, serialize, newMessagePortRpcSession, RpcSession, RpcStub, RpcTransport,
+         RpcTarget, DEFAULT_LIMITS, DEFAULT_MAX_DEPTH, type RpcLimits } from "../src/index.js"
 
 // Builds the wire string for a value nested inside `depth` escaped-array layers. Each escaped
 // array `[[ inner ]]` adds one level of recursion to the deserializer (evaluateImpl recurses into
@@ -184,6 +184,140 @@ describe("message size limits", () => {
   });
 });
 
+// A remap over the root whose callback creates an array of `width` numbers and maps over it,
+// nesting `depth` levels of maps over that same (captured) array. The innermost callback calls
+// hit(), width ** depth times if nothing stops it. All results are discarded.
+function nestedRemap(width: number, depth: number): string {
+  let level = (d: number): unknown[] => d === 0
+      ? [["pipeline", -2, ["hit"], []], 0]
+      : [["remap", -1, [], [["import", -1], ["import", -2]], level(d - 1)], 0];
+  let array = [Array.from({length: width}, (_, i) => i)];
+  return JSON.stringify(["remap", 0, [], [["import", 0]],
+      [array, ["remap", 1, [], [["import", 1], ["import", -1]], level(depth - 1)], 0]]);
+}
+
+class MapTarget extends RpcTarget {
+  hits = 0;
+  constructor(private release?: Promise<void>) { super(); }
+  hit(x: unknown) { ++this.hits; return x; }
+  rows(n: number) { return Array.from({length: n}, (_, i) => i); }
+  async slowRows(n: number) { await this.release; return this.rows(n); }
+}
+
+// Feeds `frames` to a session serving `target` and returns its first `replies` messages.
+async function runFrames(frames: string[], replies: number, target: RpcTarget,
+                         limits?: Partial<RpcLimits>): Promise<string[]> {
+  let transport = new ScriptedTransport(frames);
+  new RpcSession(transport, target, limits ? { limits } : undefined);
+  await vi.waitFor(() => expect(transport.sent.length).toBeGreaterThanOrEqual(replies),
+                   { timeout: 4000, interval: 1 });
+  await transport.expectNoAbort();
+  return transport.sent;
+}
+
+// Connects a real client to `target`, for maps that can be recorded with the public API.
+async function withClient(target: MapTarget, limits: Partial<RpcLimits> | undefined,
+                          fn: (api: RpcStub<MapTarget>) => Promise<void>): Promise<void> {
+  let { port1, port2 } = new MessageChannel();
+  newMessagePortRpcSession(port1, target, { limits });
+  try {
+    using api = newMessagePortRpcSession<MapTarget>(port2);
+    await fn(api);
+  } finally {
+    port1.close();
+    port2.close();
+  }
+}
+
+// Calls target.hit(x) for each element of the array in export `id`, mapping each to 0.
+function hitEach(id: number): unknown[] {
+  return ["remap", id, [], [["import", 0]], [["pipeline", -1, ["hit"], [["pipeline", 0]]], 0]];
+}
+
+describe("map application limits", () => {
+  it("bounds the work of nested maps that discard their results", async () => {
+    let target = new MapTarget();
+    let sent = await runFrames([`["push",${nestedRemap(10, 6)}]`, '["pull",1]'], 1, target);
+    expect(sent[0]).toBe('["resolve",1,0]');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    // Most of the 100,000 applications are innermost ones. Unbounded, there would be 1,000,000.
+    expect(target.hits).toBeGreaterThan(80_000);
+    expect(target.hits).toBeLessThanOrEqual(100_000);
+  });
+
+  it("rejects nested maps that multiply past the limit, but keeps the session", async () => {
+    let target = new MapTarget();
+    await withClient(target, { maxMapApplications: 100 }, async api => {
+      // 10 + 10 * 10 applications.
+      let rows = api.rows(10);
+      await expect(async () => await rows.map(() => rows.map(x => api.hit(x))))
+          .rejects.toThrow("maxMapApplications");
+      expect(await api.hit(5)).toBe(5);
+    });
+  });
+
+  it("accepts nested maps exactly at the limit", async () => {
+    let target = new MapTarget();
+    await withClient(target, { maxMapApplications: 110 }, async api => {
+      let rows = api.rows(10);
+      let result = await rows.map(() => rows.map(x => api.hit(x)));
+      expect(result.length).toBe(10);
+      expect(target.hits).toBe(100);
+    });
+  });
+
+  it("shares one budget between sibling maps, and gives the next message a fresh one", async () => {
+    let target = new MapTarget();
+    let map = hitEach(1);
+    let sent = await runFrames([
+      '["push",["pipeline",0,["rows"],[6]]]',
+      // 6 + 6 elements in one message is over the limit of 10...
+      `["push",${JSON.stringify(["pipeline", 0, ["hit"], [[[map, map]]]])}]`, '["pull",2]',
+      // ...but 6 in the message after it is not.
+      `["push",${JSON.stringify(["pipeline", 0, ["hit"], [map]])}]`, '["pull",3]',
+    ], 2, target, { maxMapApplications: 10 });
+
+    expect(sent.find(m => m.startsWith('["reject",2,'))).toContain("maxMapApplications");
+    expect(sent).toContain('["resolve",3,[[0,0,0,0,0,0]]]');
+    // The first of the siblings, the second message's map, and the second message's own call.
+    expect(target.hits).toBe(6 + 6 + 1);
+  });
+
+  it("applies a custom limit to a map over a pending result", async () => {
+    for (let [n, reply] of [[10, '["resolve",2,'], [11, '["reject",2,']] as const) {
+      let release!: () => void;
+      let target = new MapTarget(new Promise(resolve => { release = resolve; }));
+      let sent = runFrames([
+        `["push",["pipeline",0,["slowRows"],[${n}]]]`,
+        `["push",${JSON.stringify(hitEach(1))}]`, '["pull",2]',
+        // Later messages must not affect the budget of the pending map.
+        `["push",${JSON.stringify([[1, 2]])}]`,
+      ], 1, target, { maxMapApplications: 10 });
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(target.hits).toBe(0);
+      release();
+
+      expect((await sent)[0].startsWith(reply)).toBe(true);
+      expect(target.hits).toBe(n === 10 ? 10 : 0);
+    }
+  });
+
+  it("rejects an oversized flat map before making any calls", async () => {
+    let target = new MapTarget();
+    await withClient(target, undefined, async api => {
+      await expect(async () => await api.rows(100_001).map(x => api.hit(x)))
+          .rejects.toThrow("maxMapApplications");
+      expect(target.hits).toBe(0);
+    });
+  });
+
+  it("does not limit maps applied locally", async () => {
+    using outer = new RpcStub({ rows: [[...Array(100_001).keys()]] });
+    let result = await outer.rows.map(row => row.map(x => x));
+    expect(result[0].length).toBe(100_001);
+  });
+});
+
 describe("limits backwards compatibility", () => {
   it("DEFAULT_LIMITS has the documented values", () => {
     expect(DEFAULT_MAX_DEPTH).toBe(256);
@@ -191,6 +325,7 @@ describe("limits backwards compatibility", () => {
       maxBigIntDigits: 16384,
       maxDepth: DEFAULT_MAX_DEPTH,
       maxMessageSize: 32 * 1024 * 1024,
+      maxMapApplications: 100_000,
     });
   });
 

@@ -2,7 +2,7 @@
 // Licensed under the MIT license found in the LICENSE.txt file or at:
 //     https://opensource.org/license/mit
 
-import { StubHook, RpcPayload, typeForRpc, RpcStub, RpcPromise, LocatedPromise, PropertyName, mapKeyToPropertyName, RpcTarget, unwrapStubAndPath, streamImpl, PromiseStubHook, PayloadStubHook } from "./core.js";
+import { StubHook, RpcPayload, typeForRpc, RpcStub, RpcPromise, LocatedPromise, PropertyName, mapKeyToPropertyName, RpcTarget, unwrapStubAndPath, streamImpl, PromiseStubHook, PayloadStubHook, MapBudget } from "./core.js";
 
 export type ImportId = number;
 export type ExportId = number;
@@ -36,6 +36,7 @@ export type EncodingLevel = "string" | "jsonCompatible" | "jsonCompatibleWithByt
 // learn or agree on these values. Consequently the defaults are chosen to be far larger than any
 // legitimate message, so that no honest sender is ever rejected. A peer that exceeds a limit has
 // its message rejected (a TypeError is thrown), which tears down the session via abort().
+// The exception is `maxMapApplications`: exceeding it only rejects the affected map().
 
 export interface RpcLimits {
   // Maximum number of magnitude digits permitted in a ["bigint", "..."] wire value, excluding a
@@ -61,6 +62,12 @@ export interface RpcLimits {
   // exposed to untrusted peers should also configure transport/socket-native payload limits where
   // available.
   maxMessageSize: number;
+
+  // Maximum number of elements that all map()s in a single message, nested ones included, may be
+  // applied to. Without a cap, a small message with nested maps costs exponential work. This bounds
+  // the number of applications, not their CPU time. Exceeding it rejects only the affected map()
+  // (with a RangeError). Maps applied locally are not limited.
+  maxMapApplications: number;
 }
 
 export const DEFAULT_MAX_DEPTH = 256;
@@ -69,6 +76,7 @@ export const DEFAULT_LIMITS: RpcLimits = {
   maxBigIntDigits: 16384,
   maxDepth: DEFAULT_MAX_DEPTH,
   maxMessageSize: 32 * 1024 * 1024,
+  maxMapApplications: 100_000,
 };
 
 // =======================================================================================
@@ -783,6 +791,11 @@ export interface Importer {
   // Importer (rather than the Evaluator constructor) so that the per-session options reach the
   // Evaluator without changing how Evaluators are constructed throughout the codebase.
   getLimits(): RpcLimits;
+
+  // The budget to charge for map()s evaluated through this importer. A session has one budget per
+  // incoming message; a mapper function inherits the budget of the map it belongs to. Undefined
+  // means the instructions were recorded locally and are not limited.
+  getMapBudget(): MapBudget | undefined;
 }
 
 class NullImporter implements Importer {
@@ -802,6 +815,9 @@ class NullImporter implements Importer {
     // The standalone deserialize() entry point has no session and therefore no per-session
     // overrides, but it must still be protected -- so it enforces the bare defaults.
     return DEFAULT_LIMITS;
+  }
+  getMapBudget(): MapBudget {
+    return new MapBudget(DEFAULT_LIMITS.maxMapApplications);
   }
 }
 
@@ -1293,7 +1309,7 @@ export class Evaluator {
 
           let instructions = value[4];
 
-          let resultHook = hook.map(path, captures, instructions);
+          let resultHook = hook.map(path, captures, instructions, this.importer.getMapBudget());
 
           let promise = new RpcPromise(resultHook, []);
           this.promises.push({promise, parent, property});
