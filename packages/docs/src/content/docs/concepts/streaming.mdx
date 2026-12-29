@@ -30,6 +30,9 @@ for await (let chunk of stream) {
 }
 ```
 
+A `ReadableStream` can only be sent once, and must not be locked when you send it; otherwise the send
+fails with a `TypeError`. To send the same data twice, `tee()` the stream first.
+
 ## Flow control
 
 Streaming is done in such a way as to ensure the available bandwidth is fully used while

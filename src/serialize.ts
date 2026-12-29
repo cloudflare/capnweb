@@ -218,6 +218,10 @@ const ERROR_TYPES: Record<string, any> = {
   // TODO: DOMError? Others?
 };
 
+// ReadableStreams that have already been sent. A stream can feed only one pipe, and it stops
+// reading as `locked` once that pipe has drained it.
+let sentStreams = new WeakSet<ReadableStream>();
+
 // Converts fully-hydrated messages into object trees that are JSON-serializable for sending over
 // the wire. This is used to implement serialization -- but it doesn't take the last step of
 // actually converting to a string. (The name is meant to be the opposite of "Evaluator", which
@@ -736,10 +740,24 @@ export class Devaluator {
         }
 
         let ws = <ReadableStream>value;
+        // In either case below, a pipe would get nothing from the stream. The receiver's stream would
+        // hang, or end at once if an earlier pipe has finished, with no error on either side.
+        //
+        // Check `sentStreams` first: a stream that is still being sent is also locked.
+        if (sentStreams.has(ws)) {
+          throw new TypeError(
+              "Can't send a ReadableStream more than once. Use tee() before sending it, or create " +
+              "a new stream.");
+        }
+        if (ws.locked) {
+          throw new TypeError(
+              "Can't send a ReadableStream that is locked. Release its reader first.");
+        }
         let hook = this.source.getHookForReadableStream(ws, parent);
 
         // Create a pipe and start pumping the ReadableStream into it.
         let importId = this.exporter.createPipe(ws, hook);
+        sentStreams.add(ws);
 
         return ["readable", importId];
       }
