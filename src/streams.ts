@@ -338,7 +338,17 @@ function createWritableStreamFromHook(hook: StubHook): WritableStream {
       }
 
       const payload = RpcPayload.fromAppParams([chunk]);
-      const { promise, size } = hook.stream(["write"], payload);
+      let sent: ReturnType<StubHook["stream"]>;
+      try {
+        sent = hook.stream(["write"], payload);
+      } catch (err) {
+        // Sending the chunk failed, e.g. it couldn't be serialized. The stream machinery doesn't call
+        // abort() when write() itself fails, so tell the other end here or it would wait forever for
+        // more chunks.
+        this.abort!(err);
+        throw err;
+      }
+      const { promise, size } = sent;
 
       if (size === undefined) {
         // Local call — await the promise directly to serialize writes (no overlapping).
@@ -422,8 +432,15 @@ function createWritableStreamFromHook(hook: StubHook): WritableStream {
         windowReject = undefined;
       }
 
-      const { promise } = hook.stream(["abort"], RpcPayload.fromAppParams([reason]));
-      promise.then(() => disposeHook(), () => disposeHook());
+      try {
+        const { promise } = hook.stream(["abort"], RpcPayload.fromAppParams([reason]));
+        promise.then(() => disposeHook(), () => disposeHook());
+      } catch (err) {
+        // `reason` couldn't be serialized. Releasing the hook aborts the other end too, with a
+        // generic error. Wait a microtask: on workerd, pipeTo() aborts synchronously if the source
+        // has already errored, which is before the message that refers to this pipe has been sent.
+        queueMicrotask(disposeHook);
+      }
     }
   });
 }
