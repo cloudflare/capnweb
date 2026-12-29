@@ -3,6 +3,7 @@
 //     https://opensource.org/license/mit
 
 import { StubHook, PropertyPath, RpcPayload, RpcStub, RpcPromise, withCallInterceptor, ErrorStubHook, mapImpl, PayloadStubHook, unwrapStubAndPath, unwrapStubNoProperties } from "./core.js";
+import { RpcMainHook } from "./rpc.js";
 import { Devaluator, Exporter, Importer, ExportId, ImportId, Evaluator, RpcLimits, DEFAULT_LIMITS } from "./serialize.js";
 
 let currentMapBuilder: MapBuilder | undefined;
@@ -27,10 +28,13 @@ class MapBuilder implements Exporter {
 
   constructor(subject: StubHook, path: PropertyPath) {
     if (currentMapBuilder) {
+      // The caller keeps its own reference to the subject, so capture a dup.
+      subject = subject.dup();
+      subject.ignoreUnhandledRejections();
       this.context = {
         parent: currentMapBuilder,
         captures: [],
-        subject: currentMapBuilder.capture(subject.dup()),
+        subject: currentMapBuilder.capture(subject),
         path
       };
     } else {
@@ -98,7 +102,6 @@ class MapBuilder implements Exporter {
     return new MapVariableHook(this, this.instructions.length);
   }
 
-  // Captures `hook` for use by the instructions, taking ownership of it.
   capture(hook: StubHook): number {
     if (hook instanceof MapVariableHook && hook.mapper === this) {
       // Oh, this is already our own hook.
@@ -140,7 +143,10 @@ class MapBuilder implements Exporter {
   disposeCaptures() {
     if (!this.context.parent) {
       for (let cap of this.context.captures) {
-        cap.dispose();
+        // As in RpcSessionImpl.sendMap(), disposing the main stub would shut down the session.
+        if (!(cap instanceof RpcMainHook)) {
+          cap.dispose();
+        }
       }
       this.context.captures = [];
     }
@@ -169,7 +175,15 @@ class MapBuilder implements Exporter {
   exportPromise(hook: StubHook): ExportId {
     return this.exportStub(hook);
   }
-  getImport(hook: StubHook): ImportId | undefined {
+  getImport(hook: StubHook, isPromise?: boolean): ImportId | undefined {
+    // Promises (including property promises like `user.name`) cannot be `.dup()`'d as promises by
+    // the caller, so dup them here instead of consuming the caller's outer promise.
+    if (isPromise) {
+      hook = hook.dup();
+      hook.ignoreUnhandledRejections();
+      return this.capture(hook);
+    }
+
     let idx = this.capture(hook);
     if (this.inOutput) {
       // makeOutput() disposes the return value once it's serialized, which is before the captures
