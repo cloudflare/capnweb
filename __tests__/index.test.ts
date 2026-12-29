@@ -2274,11 +2274,43 @@ describe("map() over RPC", () => {
       using resolvedUser = await user;
       expect(resolvedUser.name).toBe("alice");
       expect(await resolvedUser.helper.ping()).toBe("pong");
+
+      // The bare main stub is also safe once the array has settled, when map() runs locally.
+      await rows;
+      expect(await rows.map(row => row.useApi(harness.stub))).toStrictEqual(["row-1", "row-2"]);
+      expect(await harness.stub.echo("alive")).toBe("alive");
       expect(helperDisposedCount).toBe(0);
     }
 
     await pumpMicrotasks();
     expect(helperDisposedCount).toBe(3);
+  });
+
+  it("leaves the session open if a queued map() passes a consumed stub", async () => {
+    class Helper extends RpcTarget {
+      add(n: number) { return n + 1; }
+    }
+    class Api extends RpcTarget {
+      getHelper() { return new Helper(); }
+      getNumbers() { return [1, 2]; }
+      callAdd(helper: RpcStub<Helper>, n: number) { return helper.add(n); }
+      ping() { return "pong"; }
+    }
+    await using harness = new TestHarness(new Api());
+    let api = harness.stub;
+    using helper = await api.getHelper();
+
+    // Queue both map()s, as when reconnecting. Without .dup(), sending the first consumes the stub.
+    let {promise, resolve} = Promise.withResolvers<RpcStub<Api>>();
+    using wrapped = new RpcPromise<Api>(promise);
+    using numbers = wrapped.getNumbers();
+    using first = numbers.map(n => api.callAdd(helper, n));
+    using second = numbers.map(n => api.callAdd(helper, n));
+    resolve(api.dup());
+
+    expect(await first).toStrictEqual([2, 3]);
+    await expect(async () => await second).rejects.toThrow("already disposed");
+    expect(await api.ping()).toBe("pong");
   });
 });
 

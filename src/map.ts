@@ -3,6 +3,7 @@
 //     https://opensource.org/license/mit
 
 import { StubHook, PropertyPath, RpcPayload, RpcStub, RpcPromise, withCallInterceptor, ErrorStubHook, mapImpl, PayloadStubHook, unwrapStubAndPath, unwrapStubNoProperties } from "./core.js";
+import { RpcMainHook } from "./rpc.js";
 import { Devaluator, Exporter, Importer, ExportId, ImportId, Evaluator, RpcLimits, DEFAULT_LIMITS } from "./serialize.js";
 
 let currentMapBuilder: MapBuilder | undefined;
@@ -142,8 +143,9 @@ class MapBuilder implements Exporter {
   }
   getImport(hook: StubHook, isPromise?: boolean): ImportId | undefined {
     // Promises (including property promises like `user.name`) cannot be `.dup()`'d as promises by
-    // the caller, so dup them here instead of consuming the caller's outer promise.
-    if (isPromise) {
+    // the caller, so dup them here instead of consuming the caller's outer promise. Likewise the
+    // main stub, since disposing it would shut down the session.
+    if (isPromise || hook instanceof RpcMainHook) {
       hook = hook.dup();
       hook.ignoreUnhandledRejections();
     }
