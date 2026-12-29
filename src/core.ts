@@ -181,24 +181,22 @@ function mapNotLoaded(): never {
   throw new Error("RPC map() implementation was not loaded.");
 }
 
-// Counts how many elements a peer's map() instructions have been applied to. Nested remaps can
-// multiply the work of a single message (each level runs once per element of the level above), so
-// all applications triggered by one incoming ["remap"] share a single budget. Maps recorded by the
-// local app have no budget.
+// Counts how many elements a peer's map() instructions are applied to. Nested maps can multiply the
+// work of a single message, so all maps in one incoming message share one budget. Wherever a budget
+// is passed around, `undefined` means the map was recorded locally and is not limited.
 export class MapBudget {
   constructor(private remaining: number) {}
 
-  charge(): void {
-    if (--this.remaining < 0) {
+  // Call before applying a map to `count` elements. A map that doesn't fit consumes nothing.
+  charge(count: number): void {
+    if (count > this.remaining) {
       throw new RangeError(
           "map() was applied to more elements than allowed for one message " +
           "(see RpcLimits.maxMapApplications).");
     }
+    this.remaining -= count;
   }
 }
-
-// Budget attached to a peer-supplied instruction list, looked up by applyMap().
-export const mapBudgets = new WeakMap<unknown[], MapBudget>();
 
 // map() is implemented in `map.ts`. We can't import it here because it would create an import
 // cycle, so instead we define two hook functions that map.ts will overwrite when it is imported.
@@ -210,7 +208,7 @@ type MapImpl = {
   // Takes ownership of `captures`, including when it throws synchronously, per the contract of
   // StubHook.map().
   applyMap(input: unknown, parent: object | undefined, owner: RpcPayload | null,
-           captures: StubHook[], instructions: unknown[])
+           captures: StubHook[], instructions: unknown[], budget: MapBudget | undefined)
           : StubHook;
 
   // Implements the .map() method of RpcStub.
@@ -307,7 +305,11 @@ export abstract class StubHook {
   // * Positive values are 1-based indexes into the instruction table, representing the results of
   //   previous instructions.
   // * Negative values are -1-based indexes into the capture list.
-  abstract map(path: PropertyPath, captures: StubHook[], instructions: unknown[]): StubHook;
+  //
+  // `budget` limits how many elements the map may be applied to, or is undefined if the map was
+  // recorded locally. Implementations that delegate to another hook must pass it on.
+  abstract map(path: PropertyPath, captures: StubHook[], instructions: unknown[],
+      budget: MapBudget | undefined): StubHook;
 
   // Read the property at the given path. Returns a StubHook representing a promise for that
   // property. This behaves very similarly to call(), except that no actual function is invoked
@@ -370,7 +372,8 @@ export class ErrorStubHook extends StubHook {
   // Per the StubHook contract, call() and map() take ownership of `args` / `captures` even on
   // failure. No callee sits behind this hook to consume them, so dispose them immediately.
   call(path: PropertyPath, args: RpcPayload): StubHook { args.dispose(); return this; }
-  map(path: PropertyPath, captures: StubHook[], instructions: unknown[]): StubHook {
+  map(path: PropertyPath, captures: StubHook[], instructions: unknown[],
+      budget: MapBudget | undefined): StubHook {
     for (let cap of captures) {
       cap.dispose();
     }
@@ -1949,7 +1952,8 @@ abstract class ValueStubHook extends StubHook {
     }));
   }
 
-  map(path: PropertyPath, captures: StubHook[], instructions: unknown[]): StubHook {
+  map(path: PropertyPath, captures: StubHook[], instructions: unknown[],
+      budget: MapBudget | undefined): StubHook {
     try {
       let followResult: FollowPathResult;
       try {
@@ -1964,11 +1968,12 @@ abstract class ValueStubHook extends StubHook {
       }
 
       if (followResult.hook) {
-        return followResult.hook.map(followResult.remainingPath, captures, instructions);
+        return followResult.hook.map(followResult.remainingPath, captures, instructions, budget);
       }
 
       return mapImpl.applyMap(
-          followResult.value, followResult.parent, followResult.owner, captures, instructions);
+          followResult.value, followResult.parent, followResult.owner, captures, instructions,
+          budget);
     } catch (err) {
       // Past the inner catch, ownership of the captures has been transferred to the delegate's
       // map() or to applyMap(), so it would be incorrect to dispose them here.
@@ -2258,9 +2263,10 @@ export class PromiseStubHook extends StubHook {
     return { promise };
   }
 
-  map(path: PropertyPath, captures: StubHook[], instructions: unknown[]): StubHook {
+  map(path: PropertyPath, captures: StubHook[], instructions: unknown[],
+      budget: MapBudget | undefined): StubHook {
     return new PromiseStubHook(this.promise.then(
-        hook => hook.map(path, captures, instructions),
+        hook => hook.map(path, captures, instructions, budget),
         err => {
           // The backing promise rejected, so no callee ever existed to take ownership of the
           // captures.

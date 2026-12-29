@@ -3,7 +3,8 @@
 //     https://opensource.org/license/mit
 
 import {
-  StubHook, RpcPayload, PropertyPath, ErrorStubHook, PayloadStubHook, PromiseStubHook, streamImpl
+  StubHook, RpcPayload, PropertyPath, ErrorStubHook, PayloadStubHook, PromiseStubHook, streamImpl,
+  MapBudget
 } from "./core.js";
 
 // =======================================================================================
@@ -74,7 +75,8 @@ class WritableStreamStubHook extends StubHook {
     }
   }
 
-  map(path: PropertyPath, captures: StubHook[], instructions: unknown[]): StubHook {
+  map(path: PropertyPath, captures: StubHook[], instructions: unknown[],
+      budget: MapBudget | undefined): StubHook {
     // WritableStreams don't support map operations.
     for (let cap of captures) {
       cap.dispose();
@@ -465,7 +467,8 @@ class ReadableStreamStubHook extends StubHook {
     return new ErrorStubHook(new Error("Cannot call methods on a ReadableStream stub"));
   }
 
-  map(path: PropertyPath, captures: StubHook[], instructions: unknown[]): StubHook {
+  map(path: PropertyPath, captures: StubHook[], instructions: unknown[],
+      budget: MapBudget | undefined): StubHook {
     for (let cap of captures) {
       cap.dispose();
     }

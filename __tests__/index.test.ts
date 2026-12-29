@@ -2950,7 +2950,7 @@ describe("PromiseStubHook", () => {
     let spy = disposalSpy();
     let capture = unwrapStubTakingOwnership(<any>new RpcStub(spy.target));
     let hook = new ErrorStubHook(new Error("broken"));
-    hook.map([], [capture], []);
+    hook.map([], [capture], [], undefined);
     expect(spy.wasDisposed()).toBe(true);
   });
 

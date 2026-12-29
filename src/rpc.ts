@@ -2,7 +2,7 @@
 // Licensed under the MIT license found in the LICENSE.txt file or at:
 //     https://opensource.org/license/mit
 
-import { StubHook, RpcPayload, RpcStub, PropertyPath, PayloadStubHook, ErrorStubHook, RpcTarget, unwrapStubAndPath, streamImpl } from "./core.js";
+import { StubHook, RpcPayload, RpcStub, PropertyPath, PayloadStubHook, ErrorStubHook, RpcTarget, unwrapStubAndPath, streamImpl, MapBudget } from "./core.js";
 import { Devaluator, Evaluator, ExportId, ImportId, Exporter, Importer, serialize, EncodingLevel, RpcLimits, DEFAULT_LIMITS } from "./serialize.js";
 
 /**
@@ -369,15 +369,17 @@ class RpcImportHook extends StubHook {
     }
   }
 
-  map(path: PropertyPath, captures: StubHook[], instructions: unknown[]): StubHook {
+  map(path: PropertyPath, captures: StubHook[], instructions: unknown[],
+      budget: MapBudget | undefined): StubHook {
     let entry = this.getEntryTakingOwnership(() => {
       for (let cap of captures) {
         cap.dispose();
       }
     });
     if (entry.resolution) {
-      return entry.resolution.map(path, captures, instructions);
+      return entry.resolution.map(path, captures, instructions, budget);
     } else {
+      // The peer applies the map, under its own limits.
       return entry.session.sendMap(entry.importId, path, captures, instructions);
     }
   }
@@ -474,7 +476,7 @@ export type RpcSessionOptions = {
    *
    * Limits are a purely local, receiver-side decision -- the protocol has no negotiation step, so
    * the peer never learns these values. A message that exceeds a limit is rejected, aborting the
-   * session.
+   * session. The exception is `maxMapApplications`, which only rejects the affected `map()`.
    */
   limits?: Partial<RpcLimits>;
 };
@@ -512,6 +514,9 @@ class RpcSessionImpl implements Importer, Exporter {
   // per-session overrides.
   private limits: RpcLimits;
 
+  // Shared by all maps in the message currently being processed; replaced for each message.
+  private mapBudget: MapBudget;
+
   constructor(private transport: AnyRpcTransport, mainHook: StubHook,
       private options: RpcSessionOptions) {
     // `RpcTransport` has no `encodingLevel` field, so its presence is what marks a custom-encoding
@@ -533,6 +538,7 @@ class RpcSessionImpl implements Importer, Exporter {
     this.encodingLevel = level;
 
     this.limits = { ...DEFAULT_LIMITS, ...options.limits };
+    this.mapBudget = new MapBudget(this.limits.maxMapApplications);
 
     // Export zero is automatically the bootstrap object.
     this.exports.push({hook: mainHook, refcount: 1});
@@ -736,6 +742,10 @@ class RpcSessionImpl implements Importer, Exporter {
 
   getLimits(): RpcLimits {
     return this.limits;
+  }
+
+  getMapBudget(): MapBudget {
+    return this.mapBudget;
   }
 
   createPipe(readable: ReadableStream, readableHook: StubHook): ImportId {
@@ -1054,6 +1064,8 @@ class RpcSessionImpl implements Importer, Exporter {
 
       // Only parse JSON at "string" level; otherwise message is already an object
       let msg = this.encodingLevel === "string" ? JSON.parse(raw as string) : raw;
+
+      this.mapBudget = new MapBudget(this.limits.maxMapApplications);
 
       if (msg instanceof Array) {
         switch (msg[0]) {

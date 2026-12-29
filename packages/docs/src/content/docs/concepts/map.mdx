@@ -207,6 +207,11 @@ N × M calls from a single client message, which is the cheapest denial-of-servi
 
 Unbounded *recursion* is comparatively harmless: recording happens on the calling side, so an
 infinitely recursive callback overflows the caller's own stack before anything is sent. That
-protects you from your own bug, not from a peer who crafts a large recording deliberately. Server-side
-resource limits remain your responsibility.
+protects you from your own bug, not from a peer who crafts a large recording deliberately.
+
+As a backstop, the receiver applies the maps in one message to at most 100,000 elements in total,
+and rejects a `map()` that would go over. The receiving side can change this with
+[`limits.maxMapApplications`](/guides/security/#rate-limit-because-pipelining-is-cheap-for-attackers).
+It doesn't bound what each call costs, so other server-side resource limits remain your
+responsibility.
 :::
