@@ -144,6 +144,27 @@ describe("message depth limits", () => {
         .toThrowError(/maximum allowed message depth/);
   });
 
+  it("counts a primitive at the limit as a level of nesting", () => {
+    let nest = (depth: number, wrap: (inner: unknown) => unknown, leaf: unknown) => {
+      let value = leaf;
+      for (let i = 0; i < depth; i++) value = wrap(value);
+      return value;
+    };
+    let max = DEFAULT_MAX_DEPTH;
+
+    expect(() => deserialize(nestedEscapedArrays(max - 1))).not.toThrow();
+    expect(() => deserialize(nestedEscapedArrays(max)))
+        .toThrowError(/maximum allowed message depth/);
+    expect(() => deserialize('{"a":'.repeat(max - 1) + '"x"' + "}".repeat(max - 1))).not.toThrow();
+    expect(() => deserialize('{"a":'.repeat(max) + '"x"' + "}".repeat(max)))
+        .toThrowError(/maximum allowed message depth/);
+
+    expect(() => serialize(nest(max - 1, v => [v], 1))).not.toThrow();
+    expect(() => serialize(nest(max, v => [v], 1))).toThrowError(/maximum allowed depth/);
+    expect(() => serialize(nest(max - 1, v => ({ a: v }), "x"))).not.toThrow();
+    expect(() => serialize(nest(max, v => ({ a: v }), "x"))).toThrowError(/maximum allowed depth/);
+  });
+
   it("honors a per-session override of maxDepth", async () => {
     // Override depth to a small value; nesting beyond it aborts the session.
     let deep = nestedEscapedArrays(10);
