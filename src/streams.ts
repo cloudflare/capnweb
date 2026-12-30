@@ -442,14 +442,28 @@ type BoxedReadableState = {
   refcount: number;
   stream: ReadableStream;
   canceled: boolean;
+  copied: boolean;  // whether a copy taken from a settled result has joined this refcount
 };
+
+// The newest state for each stream. A stream can have several, e.g. when an app returns one that it
+// received: the result holds the first, and the return value the second.
+const readableStates = new WeakMap<ReadableStream, BoxedReadableState>();
 
 class ReadableStreamStubHook extends StubHook {
   private state?: BoxedReadableState;  // undefined when disposed
 
-  // Creates a new ReadableStreamStubHook.
-  static create(stream: ReadableStream): ReadableStreamStubHook {
-    return new ReadableStreamStubHook({ refcount: 1, stream, canceled: false });
+  // Creates a new ReadableStreamStubHook. `share` joins the refcount of the hook which already owns
+  // `stream`, for copying it out of an owned payload.
+  static create(stream: ReadableStream, share = false): ReadableStreamStubHook {
+    let state = share
+        ? readableStates.get(stream) : { refcount: 0, stream, canceled: false, copied: false };
+    if (!state || (share && state.refcount === 0)) {
+      throw new Error("Can't copy a ReadableStream.");
+    }
+    ++state.refcount;
+    state.copied ||= share;
+    readableStates.set(stream, state);
+    return new ReadableStreamStubHook(state);
   }
 
   private constructor(state: BoxedReadableState, dupFrom?: ReadableStreamStubHook) {
@@ -496,7 +510,9 @@ class ReadableStreamStubHook extends StubHook {
     let state = this.state;
     this.state = undefined;
     if (state) {
-      if (--state.refcount === 0) {
+      // Any owner's disposal cancels the stream, unless a copy still depends on a newer owner.
+      let newest = readableStates.get(state.stream)!;
+      if (--state.refcount === 0 && !(newest.copied && newest.refcount > 0)) {
         if (!state.canceled) {
           state.canceled = true;
 
