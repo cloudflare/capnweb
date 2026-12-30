@@ -3,6 +3,7 @@
 //     https://opensource.org/license/mit
 
 import { StubHook, PropertyPath, RpcPayload, RpcStub, RpcPromise, withCallInterceptor, ErrorStubHook, mapImpl, PayloadStubHook, unwrapStubAndPath, unwrapStubNoProperties } from "./core.js";
+import { RpcMainHook } from "./rpc.js";
 import { Devaluator, Exporter, Importer, ExportId, ImportId, Evaluator, RpcLimits, DEFAULT_LIMITS } from "./serialize.js";
 
 let currentMapBuilder: MapBuilder | undefined;
@@ -24,10 +25,11 @@ class MapBuilder implements Exporter {
 
   constructor(subject: StubHook, path: PropertyPath) {
     if (currentMapBuilder) {
+      // The caller keeps its own reference to the subject, so capture a dup.
       this.context = {
         parent: currentMapBuilder,
         captures: [],
-        subject: currentMapBuilder.capture(subject),
+        subject: currentMapBuilder.capture(subject.dup()),
         path
       };
     } else {
@@ -54,9 +56,12 @@ class MapBuilder implements Exporter {
     let devalued: unknown;
     try {
       devalued = Devaluator.devaluate(result.value, undefined, this, result);
-    } finally {
+    } catch (err) {
       result.dispose();
+      throw err;
     }
+    // Don't dispose `result` on success: the captures own its stubs, and the caller still owns any
+    // promises or main stub, which were captured as dups.
 
     // The result is the final instruction. This doesn't actually fit our MapInstruction type
     // signature, so we cheat a bit.
@@ -106,6 +111,8 @@ class MapBuilder implements Exporter {
         let parentIdx = this.context.parent.capture(hook);
         this.context.captures.push(parentIdx);
       } else {
+        // If the capture rejects, the calls that use it report it.
+        hook.ignoreUnhandledRejections();
         this.context.captures.push(hook);
       }
       result = -this.context.captures.length;
@@ -137,7 +144,13 @@ class MapBuilder implements Exporter {
   exportPromise(hook: StubHook): ExportId {
     return this.exportStub(hook);
   }
-  getImport(hook: StubHook): ImportId | undefined {
+  getImport(hook: StubHook, isPromise?: boolean): ImportId | undefined {
+    // Promises (including property promises like `user.name`) cannot be `.dup()`'d as promises by
+    // the caller, so dup them here instead of consuming the caller's outer promise. Likewise the
+    // main stub, since disposing it would shut down the session.
+    if (isPromise || hook instanceof RpcMainHook) {
+      hook = hook.dup();
+    }
     return this.capture(hook);
   }
 
