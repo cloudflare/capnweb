@@ -97,6 +97,10 @@ The `.dup()` in that last line is required. Stubs captured by a recording are co
 the map completes, so passing `listener` bare leaves your outer stub disposed, and the next thing
 you do with it throws `Attempted to use an RPC StubHook after it was disposed.`
 
+Captured promises, their properties (such as `user.name`), and the session's main stub are the
+exception: pass them bare. The recording takes its own reference, so you still own the original and
+must dispose it as usual.
+
 ## Which side runs what
 
 The answer has two halves:

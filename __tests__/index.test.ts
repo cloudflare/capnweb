@@ -2293,23 +2293,94 @@ describe("map() over RPC", () => {
     class Api extends RpcTarget {
       getHelper() { return new Helper(); }
       getNumbers() { return [1, 2]; }
-      callAdd(helper: RpcStub<Helper>, n: number) { return helper.add(n); }
+      async callAdd(helper: RpcStub<Helper>, log: RpcStub<(n: number) => void>, n: number) {
+        await log(n);
+        return helper.add(n);
+      }
       ping() { return "pong"; }
     }
     await using harness = new TestHarness(new Api());
     let api = harness.stub;
     using helper = await api.getHelper();
+    let logged: number[] = [];
+    let logDisposed = false;
+    let log = new RpcStub(Object.assign(
+        (n: number) => { logged.push(n); }, {[Symbol.dispose]() { logDisposed = true; }}));
 
-    // Queue both map()s, as when reconnecting. Without .dup(), sending the first consumes the stub.
+    // Queue both map()s, as when reconnecting. Without .dup(), sending the first consumes `helper`.
+    // The second must fail without taking away `log`, which the first is still using.
     let {promise, resolve} = Promise.withResolvers<RpcStub<Api>>();
     using wrapped = new RpcPromise<Api>(promise);
     using numbers = wrapped.getNumbers();
-    using first = numbers.map(n => api.callAdd(helper, n));
-    using second = numbers.map(n => api.callAdd(helper, n));
+    using first = numbers.map(n => api.callAdd(helper, log, n));
+    using second = numbers.map(n => [api.callAdd(helper, log, n), log.dup()]);
     resolve(api.dup());
 
     expect(await first).toStrictEqual([2, 3]);
     await expect(async () => await second).rejects.toThrow("already disposed");
+    expect(logged).toStrictEqual([1, 2]);
+    expect(await api.ping()).toBe("pong");
+    await pumpMicrotasks();
+    expect(logDisposed).toBe(true);
+  });
+
+  it("can pass a stub that settled after an earlier map() exported it", async () => {
+    class Helper extends RpcTarget {
+      add(n: number) { return n + 1; }
+    }
+    class Api extends RpcTarget {
+      getHelper() { return new Helper(); }
+      getNumbers() { return [1, 2]; }
+      callAdd(helper: RpcStub<Helper>, n: number) { return helper.add(n); }
+    }
+    await using harness = new TestHarness(new Api());
+    let api = harness.stub;
+    using numbers = api.getNumbers();
+    let {promise, resolve} = Promise.withResolvers<RpcStub<Api>>();
+    using wrapped = new RpcPromise<Api>(promise);
+    using pendingHelper = wrapped.getHelper();
+    let helper: any = pendingHelper.dup();
+
+    harness.serverTransport.fence();  // keep the first map() in flight
+    using first = numbers.map(n => api.callAdd(helper, n));
+    resolve(api.dup());
+    await pumpMicrotasks();
+    using second = numbers.map(n => api.callAdd(helper, n));
+    harness.serverTransport.releaseFence();
+
+    expect(await second).toStrictEqual([2, 3]);
+    expect(await first).toStrictEqual([2, 3]);
+  });
+
+  it("can return captured stubs and promises", async () => {
+    class Helper extends RpcTarget {
+      add(n: number) { return n + 1; }
+    }
+    class Api extends RpcTarget {
+      getHelper() { return new Helper(); }
+      getUser() { return { name: "alice" }; }
+      getNumbers() { return [1, 2]; }
+      ping() { return "pong"; }
+    }
+    await using harness = new TestHarness(new Api());
+    let api: any = harness.stub;
+    using helper = await api.getHelper();
+    using user = api.getUser();
+    using numbers = api.getNumbers();
+
+    using users = await numbers.map((_: any) => user);
+    expect(users).toStrictEqual([{ name: "alice" }, { name: "alice" }]);
+    expect(await user).toStrictEqual({ name: "alice" });
+
+    using helpers = await numbers.map((_: any) => helper.dup());
+    expect(await helpers[1].add(1)).toBe(2);
+    expect(await helper.add(1)).toBe(2);
+    // If the result can't be sent, the dup in it is released.
+    expect(() => numbers.map((_: any) => [new Helper(), helper.dup()]))
+        .toThrow("inside a mapper function");
+
+    using apis = await numbers.map((_: any) => api);
+    expect(await apis[1].ping()).toBe("pong");
     expect(await api.ping()).toBe("pong");
   });
 });
@@ -5520,18 +5591,20 @@ describe("settled wrapper and map() capture regressions", () => {
     expect(promiseExports(harness)).toStrictEqual([]);
   });
 
-  for (let position of ["argument", "nested subject"]) {
+  for (let position of ["argument", "receiver", "nested subject"]) {
     it(`rejection of a promise captured as ${position} is reported only to the caller`, async () => {
       await expectNoUnhandledRejections(async () => {
         await using harness = new TestHarness(new Api());
-        using nums = harness.stub.nums();
-        let broken = new RpcPromise<string[]>(Promise.reject(new Error("reconnect failed")));
-        harness.serverTransport.fence();
-        let result = position === "argument"
-            ? nums.map(n => harness.stub.pair(n, broken))
-            : nums.map(n => broken.map(t => t));
+        let {promise, resolve} = Promise.withResolvers<RpcStub<Api>>();
+        using wrapped = new RpcPromise<Api>(promise);
+        using nums = wrapped.nums();
+        let broken: any = new RpcPromise(Promise.reject(new Error("reconnect failed")));
+        // The map() stays queued until after the capture has rejected.
+        let result = position === "argument" ? nums.map(n => harness.stub.pair(n, broken))
+            : position === "receiver" ? nums.map(n => broken.pair(n, n))
+            : nums.map(n => broken.map((t: any) => t));
         await new Promise(resolve => setTimeout(resolve, 0));
-        harness.serverTransport.releaseFence();
+        resolve(harness.stub.dup());
         await expect(() => result).rejects.toThrow("reconnect failed");
       });
     });

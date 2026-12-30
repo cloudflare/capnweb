@@ -922,7 +922,8 @@ class RpcSessionImpl implements Importer, Exporter {
       }
     } catch (err) {
       for (let cap of captures) {
-        cap.dispose();
+        // If an earlier map() exported this same hook, the export table owns it.
+        if (!this.reverseExports.has(cap)) cap.dispose();
       }
       throw err;
     }
@@ -936,7 +937,8 @@ class RpcSessionImpl implements Importer, Exporter {
     let devaluedCaptures = captures.map(hook => {
       let importId = this.getImport(hook);
       if (importId !== undefined) {
-        importsToDispose.push(hook);
+        // As above. The hook may have been exported while pending, and settled since.
+        if (!this.reverseExports.has(hook)) importsToDispose.push(hook);
         return ["import", importId];
       } else {
         return ["export", this.exportStub(hook)];

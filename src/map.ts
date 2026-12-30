@@ -26,12 +26,10 @@ class MapBuilder implements Exporter {
   constructor(subject: StubHook, path: PropertyPath) {
     if (currentMapBuilder) {
       // The caller keeps its own reference to the subject, so capture a dup.
-      subject = subject.dup();
-      subject.ignoreUnhandledRejections();
       this.context = {
         parent: currentMapBuilder,
         captures: [],
-        subject: currentMapBuilder.capture(subject),
+        subject: currentMapBuilder.capture(subject.dup()),
         path
       };
     } else {
@@ -58,9 +56,12 @@ class MapBuilder implements Exporter {
     let devalued: unknown;
     try {
       devalued = Devaluator.devaluate(result.value, undefined, this, result);
-    } finally {
+    } catch (err) {
       result.dispose();
+      throw err;
     }
+    // Don't dispose `result` on success: the captures own its stubs, and the caller still owns any
+    // outer promises or main stub, which were captured as dups.
 
     // The result is the final instruction. This doesn't actually fit our MapInstruction type
     // signature, so we cheat a bit.
@@ -110,6 +111,8 @@ class MapBuilder implements Exporter {
         let parentIdx = this.context.parent.capture(hook);
         this.context.captures.push(parentIdx);
       } else {
+        // If the capture rejects, the map()'s own result reports it.
+        hook.ignoreUnhandledRejections();
         this.context.captures.push(hook);
       }
       result = -this.context.captures.length;
@@ -147,7 +150,6 @@ class MapBuilder implements Exporter {
     // main stub, since disposing it would shut down the session.
     if (isPromise || hook instanceof RpcMainHook) {
       hook = hook.dup();
-      hook.ignoreUnhandledRejections();
     }
     return this.capture(hook);
   }
