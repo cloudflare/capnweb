@@ -912,11 +912,20 @@ class RpcSessionImpl implements Importer, Exporter {
 
   sendMap(id: ImportId, path: PropertyPath, captures: StubHook[], instructions: unknown[])
       : RpcImportHook {
-    if (this.abortReason) {
+    try {
+      if (this.abortReason) throw this.abortReason;
+
+      // Throws if a stub was already consumed. Exporting it would abort the session when the peer
+      // uses it.
       for (let cap of captures) {
-        cap.dispose();
+        cap.dup().dispose();
       }
-      throw this.abortReason;
+    } catch (err) {
+      for (let cap of captures) {
+        // If an earlier map() exported this same hook, the export table owns it.
+        if (!this.reverseExports.has(cap)) cap.dispose();
+      }
+      throw err;
     }
 
     // Note: This loop cannot throw synchronously after the abortReason check above. getImport()
@@ -928,10 +937,8 @@ class RpcSessionImpl implements Importer, Exporter {
     let devaluedCaptures = captures.map(hook => {
       let importId = this.getImport(hook);
       if (importId !== undefined) {
-        // RpcMainHook holds no per-capture refcount and disposing it shuts down the session.
-        if (!(hook instanceof RpcMainHook)) {
-          importsToDispose.push(hook);
-        }
+        // As above. The hook may have been exported while pending, and settled since.
+        if (!this.reverseExports.has(hook)) importsToDispose.push(hook);
         return ["import", importId];
       } else {
         return ["export", this.exportStub(hook)];

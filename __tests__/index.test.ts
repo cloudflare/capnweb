@@ -2274,11 +2274,114 @@ describe("map() over RPC", () => {
       using resolvedUser = await user;
       expect(resolvedUser.name).toBe("alice");
       expect(await resolvedUser.helper.ping()).toBe("pong");
+
+      // The bare main stub is also safe once the array has settled, when map() runs locally.
+      await rows;
+      expect(await rows.map(row => row.useApi(harness.stub))).toStrictEqual(["row-1", "row-2"]);
+      expect(await harness.stub.echo("alive")).toBe("alive");
       expect(helperDisposedCount).toBe(0);
     }
 
     await pumpMicrotasks();
     expect(helperDisposedCount).toBe(3);
+  });
+
+  it("leaves the session open if a queued map() passes a consumed stub", async () => {
+    class Helper extends RpcTarget {
+      add(n: number) { return n + 1; }
+    }
+    class Api extends RpcTarget {
+      getHelper() { return new Helper(); }
+      getNumbers() { return [1, 2]; }
+      async callAdd(helper: RpcStub<Helper>, log: RpcStub<(n: number) => void>, n: number) {
+        await log(n);
+        return helper.add(n);
+      }
+      ping() { return "pong"; }
+    }
+    await using harness = new TestHarness(new Api());
+    let api = harness.stub;
+    using helper = await api.getHelper();
+    let logged: number[] = [];
+    let logDisposed = false;
+    let log = new RpcStub(Object.assign(
+        (n: number) => { logged.push(n); }, {[Symbol.dispose]() { logDisposed = true; }}));
+
+    // Queue both map()s, as when reconnecting. Without .dup(), sending the first consumes `helper`.
+    // The second must fail without taking away `log`, which the first is still using.
+    let {promise, resolve} = Promise.withResolvers<RpcStub<Api>>();
+    using wrapped = new RpcPromise<Api>(promise);
+    using numbers = wrapped.getNumbers();
+    using first = numbers.map(n => api.callAdd(helper, log, n));
+    using second = numbers.map(n => [api.callAdd(helper, log, n), log.dup()]);
+    resolve(api.dup());
+
+    expect(await first).toStrictEqual([2, 3]);
+    await expect(async () => await second).rejects.toThrow("already disposed");
+    expect(logged).toStrictEqual([1, 2]);
+    expect(await api.ping()).toBe("pong");
+    await pumpMicrotasks();
+    expect(logDisposed).toBe(true);
+  });
+
+  it("can pass a stub that settled after an earlier map() exported it", async () => {
+    class Helper extends RpcTarget {
+      add(n: number) { return n + 1; }
+    }
+    class Api extends RpcTarget {
+      getHelper() { return new Helper(); }
+      getNumbers() { return [1, 2]; }
+      callAdd(helper: RpcStub<Helper>, n: number) { return helper.add(n); }
+    }
+    await using harness = new TestHarness(new Api());
+    let api = harness.stub;
+    using numbers = api.getNumbers();
+    let {promise, resolve} = Promise.withResolvers<RpcStub<Api>>();
+    using wrapped = new RpcPromise<Api>(promise);
+    using pendingHelper = wrapped.getHelper();
+    let helper: any = pendingHelper.dup();
+
+    harness.serverTransport.fence();  // keep the first map() in flight
+    using first = numbers.map(n => api.callAdd(helper, n));
+    resolve(api.dup());
+    await pumpMicrotasks();
+    using second = numbers.map(n => api.callAdd(helper, n));
+    harness.serverTransport.releaseFence();
+
+    expect(await second).toStrictEqual([2, 3]);
+    expect(await first).toStrictEqual([2, 3]);
+  });
+
+  it("can return captured stubs and promises", async () => {
+    class Helper extends RpcTarget {
+      add(n: number) { return n + 1; }
+    }
+    class Api extends RpcTarget {
+      getHelper() { return new Helper(); }
+      getUser() { return { name: "alice" }; }
+      getNumbers() { return [1, 2]; }
+      ping() { return "pong"; }
+    }
+    await using harness = new TestHarness(new Api());
+    let api: any = harness.stub;
+    using helper = await api.getHelper();
+    using user = api.getUser();
+    using numbers = api.getNumbers();
+
+    using users = await numbers.map((_: any) => user);
+    expect(users).toStrictEqual([{ name: "alice" }, { name: "alice" }]);
+    expect(await user).toStrictEqual({ name: "alice" });
+
+    using helpers = await numbers.map((_: any) => helper.dup());
+    expect(await helpers[1].add(1)).toBe(2);
+    expect(await helper.add(1)).toBe(2);
+    // If the result can't be sent, the dup in it is released.
+    expect(() => numbers.map((_: any) => [new Helper(), helper.dup()]))
+        .toThrow("inside a mapper function");
+
+    using apis = await numbers.map((_: any) => api);
+    expect(await apis[1].ping()).toBe("pong");
+    expect(await api.ping()).toBe("pong");
   });
 
   it("a failing callback that captured the main stub leaves the session open", async () => {
@@ -2330,16 +2433,6 @@ describe("map() over RPC", () => {
       expect(log).toStrictEqual(["disposed"]);
     }
 
-    it("can call it", () => withHelper(async (helper, api) => {
-      using numbers = api.getNumbers();
-      expect(await numbers.map(n => helper.add(n))).toStrictEqual([2, 3]);
-    }));
-
-    it("can pass a dup of it in a call", () => withHelper(async (helper, api) => {
-      using numbers = api.getNumbers();
-      expect(await numbers.map(n => api.callAdd(helper.dup(), n))).toStrictEqual([2, 3]);
-    }));
-
     it("can return it", () => withHelper(async (helper, api) => {
       using numbers = api.getNumbers();
       using result = await numbers.map(n => ({n, helper: helper.dup()}));
@@ -2370,6 +2463,17 @@ describe("map() over RPC", () => {
         throw new Error("callback failed");
       })).toThrow("callback failed");
       expect(() => numbers.map(n => [helper.add(n), helper.dup(), new Helper([])]))
+          .toThrow("inside a mapper function");
+    }));
+
+    it("releases a dup returned by a nested map() if the outer callback fails",
+        () => withHelper(async (helper, api) => {
+      using numbers = api.getNumbers();
+      expect(() => numbers.map(_ => {
+        numbers.map(_ => helper.dup());
+        throw new Error("callback failed");
+      })).toThrow("callback failed");
+      expect(() => numbers.map(_ => [numbers.map(_ => helper.dup()), new Helper([])]))
           .toThrow("inside a mapper function");
     }));
   });
@@ -3409,6 +3513,31 @@ describe("constructing RpcPromise from a promise", () => {
   it("does not report an unhandled rejection for an unused promise", async () => {
     new RpcPromise<Counter>(Promise.reject(new Error("ignored")));
     await pumpMicrotasks();
+  });
+
+  // Only Node lets us observe unhandled rejections.
+  it.runIf(typeof process !== "undefined" && typeof process.on === "function" &&
+      navigator.userAgent !== "Cloudflare-Workers")(
+      "reports an unhandled rejection for an unawaited call that fails once settled", async () => {
+    await using harness = new TestHarness(new TestTarget());
+    using wrapped: any = new RpcPromise(Promise.resolve(harness.stub.dup()));
+    await pumpMicrotasks();
+
+    // Vitest fails the run on any unhandled rejection, so take over from its listeners.
+    let listeners = process.listeners("unhandledRejection");
+    let unhandled: any[] = [];
+    process.removeAllListeners("unhandledRejection");
+    process.on("unhandledRejection", err => { unhandled.push(err); });
+    try {
+      wrapped.square(new (class NotSerializable {})());
+      await new Promise(resolve => setTimeout(resolve, 0));
+    } finally {
+      process.removeAllListeners("unhandledRejection");
+      for (let listener of listeners) process.on("unhandledRejection", listener);
+    }
+    expect(unhandled.map(err => err.message)).toStrictEqual([
+      expect.stringContaining("Cannot serialize value"),
+    ]);
   });
 
   it("does not report an unhandled rejection for a disposed, unawaited queued call", async () => {
@@ -5581,18 +5710,20 @@ describe("settled wrapper and map() capture regressions", () => {
     expect(promiseExports(harness)).toStrictEqual([]);
   });
 
-  for (let position of ["argument", "nested subject"]) {
+  for (let position of ["argument", "receiver", "nested subject"]) {
     it(`rejection of a promise captured as ${position} is reported only to the caller`, async () => {
       await expectNoUnhandledRejections(async () => {
         await using harness = new TestHarness(new Api());
-        using nums = harness.stub.nums();
-        let broken = new RpcPromise<string[]>(Promise.reject(new Error("reconnect failed")));
-        harness.serverTransport.fence();
-        let result = position === "argument"
-            ? nums.map(n => harness.stub.pair(n, broken))
-            : nums.map(n => broken.map(t => t));
+        let {promise, resolve} = Promise.withResolvers<RpcStub<Api>>();
+        using wrapped = new RpcPromise<Api>(promise);
+        using nums = wrapped.nums();
+        let broken: any = new RpcPromise(Promise.reject(new Error("reconnect failed")));
+        // The map() stays queued until after the capture has rejected.
+        let result = position === "argument" ? nums.map(n => harness.stub.pair(n, broken))
+            : position === "receiver" ? nums.map(n => broken.pair(n, n))
+            : nums.map(n => broken.map((t: any) => t));
         await new Promise(resolve => setTimeout(resolve, 0));
-        harness.serverTransport.releaseFence();
+        resolve(harness.stub.dup());
         await expect(() => result).rejects.toThrow("reconnect failed");
       });
     });

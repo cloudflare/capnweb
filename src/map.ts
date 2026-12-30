@@ -23,18 +23,13 @@ class MapBuilder implements Exporter {
 
   private instructions: MapInstruction[] = [];
 
-  // True while serializing the callback's return value.
-  private inOutput = false;
-
   constructor(subject: StubHook, path: PropertyPath) {
     if (currentMapBuilder) {
       // The caller keeps its own reference to the subject, so capture a dup.
-      subject = subject.dup();
-      subject.ignoreUnhandledRejections();
       this.context = {
         parent: currentMapBuilder,
         captures: [],
-        subject: currentMapBuilder.capture(subject),
+        subject: currentMapBuilder.capture(subject.dup()),
         path
       };
     } else {
@@ -59,15 +54,15 @@ class MapBuilder implements Exporter {
 
   makeOutput(result: RpcPayload): StubHook {
     let devalued: unknown;
-    this.inOutput = true;
     try {
       devalued = Devaluator.devaluate(result.value, undefined, this, result);
     } catch (err) {
       this.disposeCaptures();
-      throw err;
-    } finally {
       result.dispose();
+      throw err;
     }
+    // Don't dispose `result` on success: the captures own its stubs, and the caller still owns any
+    // promises or main stub, which were captured as dups.
 
     // The result is the final instruction. This doesn't actually fit our MapInstruction type
     // signature, so we cheat a bit.
@@ -117,6 +112,8 @@ class MapBuilder implements Exporter {
         let parentIdx = this.context.parent.capture(hook);
         this.context.captures.push(parentIdx);
       } else {
+        // If the capture rejects, the calls that use it report it.
+        hook.ignoreUnhandledRejections();
         this.context.captures.push(hook);
       }
       result = -this.context.captures.length;
@@ -125,28 +122,12 @@ class MapBuilder implements Exporter {
     return result;
   }
 
-  // Makes the capture at `idx` a dup if it is `hook` itself, so that `hook` can be disposed.
-  private replaceWithDup(idx: number, hook: StubHook) {
-    // A non-negative index is a variable, which doesn't need to be disposed.
-    if (idx >= 0) return;
-
-    let captures = this.context.captures;
-    if (this.context.parent) {
-      this.context.parent.replaceWithDup(<number>captures[-idx - 1], hook);
-    } else if (captures[-idx - 1] === hook) {
-      captures[-idx - 1] = hook.dup();
-    }
-  }
-
   // Release the captures if they'll never be passed to the subject's map(). A nested builder has
   // nothing to release, since the outermost builder holds the captures for all of them.
   disposeCaptures() {
     if (!this.context.parent) {
       for (let cap of this.context.captures) {
-        // As in RpcSessionImpl.sendMap(), disposing the main stub would shut down the session.
-        if (!(cap instanceof RpcMainHook)) {
-          cap.dispose();
-        }
+        cap.dispose();
       }
       this.context.captures = [];
     }
@@ -177,20 +158,12 @@ class MapBuilder implements Exporter {
   }
   getImport(hook: StubHook, isPromise?: boolean): ImportId | undefined {
     // Promises (including property promises like `user.name`) cannot be `.dup()`'d as promises by
-    // the caller, so dup them here instead of consuming the caller's outer promise.
-    if (isPromise) {
+    // the caller, so dup them here instead of consuming the caller's outer promise. Likewise the
+    // main stub, since disposing it would shut down the session.
+    if (isPromise || hook instanceof RpcMainHook) {
       hook = hook.dup();
-      hook.ignoreUnhandledRejections();
-      return this.capture(hook);
     }
-
-    let idx = this.capture(hook);
-    if (this.inOutput) {
-      // makeOutput() disposes the return value once it's serialized, which is before the captures
-      // are sent.
-      this.replaceWithDup(idx, hook);
-    }
-    return idx;
+    return this.capture(hook);
   }
 
   unexport(ids: Array<ExportId>): void {
