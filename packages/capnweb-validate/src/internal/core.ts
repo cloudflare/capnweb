@@ -239,7 +239,26 @@ export type ValidatedStub<T> = MaybeCallableStub<T> &
         StubBase<T>
     : StubBase<T>);
 
+// Trying union branches in order makes mismatches routine, so while a branch is being probed every
+// failure throws this one shared error instead of building a message and stack trace.
+const PROBE_MISMATCH = newValidationTypeError("capnweb-validate: union branch mismatch");
+let probeDepth = 0;
+
+function matches(validator: Validator, value: unknown, path: PropertyPath): boolean {
+  probeDepth++;
+  try {
+    validator(value, path);
+    return true;
+  } catch (err) {
+    if (!isValidationTypeError(err)) throw err;
+    return false;
+  } finally {
+    probeDepth--;
+  }
+}
+
 function fail(path: PropertyPath, expected: string, value: unknown): never {
+  if (probeDepth > 0) throw PROBE_MISMATCH;
   let actual = describe(value);
   throw newValidationTypeError(
     `capnweb-validate: at ${formatPath(
@@ -417,12 +436,7 @@ export const v = {
     return withShape(
       (value, path) => {
         for (let branch of branches) {
-          try {
-            branch(value, path);
-            return;
-          } catch (err) {
-            if (!isValidationTypeError(err)) throw err;
-          }
+          if (matches(branch, value, path)) return;
         }
         fail(path, label, value);
       },
@@ -828,6 +842,54 @@ function validateResolvedValue(
   return wrapResolvedValue(value, validator, path, side);
 }
 
+const mayHoldStubsCache = new WeakMap<Validator, boolean>();
+
+// Whether a value matching `root` could contain a stub that needs wrapping. Finding one settles it
+// for every type on the path to it; finding none settles it for every type visited.
+function mayHoldStubs(root: Validator): boolean {
+  let cached = mayHoldStubsCache.get(root);
+  if (cached !== undefined) return cached;
+  // Maps each type to the one that led to it. Iterating a Map also visits entries added on the way.
+  let foundVia = new Map<Validator, Validator | undefined>([[root, undefined]]);
+  for (let validator of foundVia.keys()) {
+    let known = mayHoldStubsCache.get(validator);
+    let shape = shapeOf(validator);
+    if (known || (shape?.kind === "stub" && shape.service)) {
+      let holder: Validator | undefined = validator;
+      for (; holder; holder = foundVia.get(holder)) mayHoldStubsCache.set(holder, true);
+      return true;
+    }
+    if (!shape || known === false) continue;
+    for (let child of childValidators(shape)) {
+      if (!foundVia.has(child)) foundVia.set(child, validator);
+    }
+  }
+  for (let validator of foundVia.keys()) mayHoldStubsCache.set(validator, false);
+  return false;
+}
+
+function childValidators(shape: RuntimeShape): Validator[] {
+  switch (shape.kind) {
+    case "array":
+    case "set":
+      return [shape.element];
+    case "map":
+      return [shape.key, shape.value];
+    case "tuple":
+      return shape.rest ? [...shape.elements, shape.rest] : shape.elements;
+    case "object": {
+      let properties = Object.values(shape.properties);
+      return shape.index ? [...properties, shape.index] : properties;
+    }
+    case "union":
+      return shape.branches;
+    case "lazy":
+      return [shape.thunk()];
+    case "stub":
+      return [];
+  }
+}
+
 function wrapResolvedValue(
   value: unknown,
   validator: Validator,
@@ -837,17 +899,13 @@ function wrapResolvedValue(
 ): unknown {
   if (path.length >= MAX_VALIDATION_DEPTH) return value;
   let shape = shapeOf(validator);
-  if (!shape) return value;
+  if (!shape || !mayHoldStubs(validator)) return value;
   if (shape.kind === "lazy")
     return wrapResolvedValue(value, shape.thunk(), path, side, wrapStubs);
   if (shape.kind === "union") {
     for (let branch of shape.branches) {
-      try {
-        branch(value, path);
+      if (matches(branch, value, path))
         return wrapResolvedValue(value, branch, path, side, wrapStubs);
-      } catch (err) {
-        if (!isValidationTypeError(err)) throw err;
-      }
     }
     return value;
   }
