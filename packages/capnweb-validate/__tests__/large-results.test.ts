@@ -70,8 +70,8 @@ describe("stub wrapping", () => {
   });
 
   it("wraps stubs reached through mutually recursive types", () => {
-    // `parent` comes before `owner`, so the search for stubs in `file` goes through `folder` and
-    // back to `file` before it finds one. `folder` must still be known to hold stubs.
+    // `parent` comes before `owner`, so the search for stubs in `file` visits `parent` before it
+    // finds one at `owner`. `parent` must not be recorded as unable to hold stubs.
     const file = v.object({
       parent: v.union([v.undefined_, v.lazy(() => folder)]),
       owner: userStub,
