@@ -27,6 +27,19 @@ export class Counter extends RpcTarget {
   }
 }
 
+// Wraps a native promise to record in `events` the methods called on it, and on their results.
+function watchCalls(promise, events) {
+  return new Proxy(promise, {
+    get(target, name) {
+      if (name === "then") return target.then.bind(target);
+      return (...args) => {
+        events.push(name);
+        return watchCalls(target[name](...args), events);
+      };
+    }
+  });
+}
+
 export class TestDo extends DurableObject {
   setValue(val) {
     this.value = val;
@@ -47,6 +60,14 @@ export class TestDo extends DurableObject {
 
   callCounter(callback) {
     return callback.increment();
+  }
+
+  getTestTarget() {
+    return new TestTarget(this.env);
+  }
+
+  async writeTo(stream, text) {
+    await new Response(text).body.pipeTo(stream);
   }
 }
 
@@ -78,6 +99,18 @@ export class TestTarget extends RpcTarget {
 
   getDurableObject(name) {
     return this.env.TEST_DO.getByName(name);
+  }
+
+  getWatchedTarget() {
+    this.events = [];
+    let target = this.env.TEST_DO.getByName("watched").getTestTarget();
+    target.then(() => this.events.push("target returned"));
+    return watchCalls(target, this.events);
+  }
+
+  // The caller passes a promise for `result`, so this runs once that has resolved.
+  getWatchedEvents(result) {
+    return {events: this.events, result};
   }
 }
 
