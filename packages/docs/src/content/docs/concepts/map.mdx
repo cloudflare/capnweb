@@ -99,7 +99,8 @@ you do with it throws `Attempted to use an RPC StubHook after it was disposed.`
 
 Captured promises, their properties (such as `user.name`), and the session's main stub are the
 exception: pass them bare. The recording takes its own reference, so you still own the original and
-must dispose it as usual.
+must dispose it as usual. If you wrap a native promise in `new RpcPromise()`, do it outside the
+callback so that you can dispose it.
 
 ## Which side runs what
 

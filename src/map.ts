@@ -61,7 +61,7 @@ class MapBuilder implements Exporter {
       throw err;
     }
     // Don't dispose `result` on success: the captures own its stubs, and the caller still owns any
-    // outer promises or main stub, which were captured as dups.
+    // promises or main stub, which were captured as dups.
 
     // The result is the final instruction. This doesn't actually fit our MapInstruction type
     // signature, so we cheat a bit.
@@ -111,7 +111,7 @@ class MapBuilder implements Exporter {
         let parentIdx = this.context.parent.capture(hook);
         this.context.captures.push(parentIdx);
       } else {
-        // If the capture rejects, the map()'s own result reports it.
+        // If the capture rejects, the calls that use it report it.
         hook.ignoreUnhandledRejections();
         this.context.captures.push(hook);
       }

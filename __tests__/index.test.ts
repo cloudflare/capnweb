@@ -3421,6 +3421,31 @@ describe("constructing RpcPromise from a promise", () => {
     await pumpMicrotasks();
   });
 
+  // Only Node lets us observe unhandled rejections.
+  it.runIf(typeof process !== "undefined" && typeof process.on === "function" &&
+      navigator.userAgent !== "Cloudflare-Workers")(
+      "reports an unhandled rejection for an unawaited call that fails once settled", async () => {
+    await using harness = new TestHarness(new TestTarget());
+    using wrapped: any = new RpcPromise(Promise.resolve(harness.stub.dup()));
+    await pumpMicrotasks();
+
+    // Vitest fails the run on any unhandled rejection, so take over from its listeners.
+    let listeners = process.listeners("unhandledRejection");
+    let unhandled: any[] = [];
+    process.removeAllListeners("unhandledRejection");
+    process.on("unhandledRejection", err => { unhandled.push(err); });
+    try {
+      wrapped.square(new (class NotSerializable {})());
+      await new Promise(resolve => setTimeout(resolve, 0));
+    } finally {
+      process.removeAllListeners("unhandledRejection");
+      for (let listener of listeners) process.on("unhandledRejection", listener);
+    }
+    expect(unhandled.map(err => err.message)).toStrictEqual([
+      expect.stringContaining("Cannot serialize value"),
+    ]);
+  });
+
   it("does not report an unhandled rejection for a disposed, unawaited queued call", async () => {
     using stub = new RpcPromise<Counter>(Promise.reject(new Error("ignored")));
     using result = stub.increment();  // never awaited; disposal alone must observe the error

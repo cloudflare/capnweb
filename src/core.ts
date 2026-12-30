@@ -2217,7 +2217,8 @@ export class PromiseStubHook extends StubHook {
     try {
       return op(hook);
     } catch (err) {
-      return new ErrorStubHook(err);
+      // Not ErrorStubHook, which would hide the error if the caller never awaits the result.
+      return new PromiseStubHook(Promise.reject(err));
     }
   }
 
