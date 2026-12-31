@@ -57,6 +57,7 @@ class MapBuilder implements Exporter {
     try {
       devalued = Devaluator.devaluate(result.value, undefined, this, result);
     } catch (err) {
+      this.disposeCaptures();
       result.dispose();
       throw err;
     }
@@ -121,6 +122,17 @@ class MapBuilder implements Exporter {
     return result;
   }
 
+  // Release the captures if they'll never be passed to the subject's map(). A nested builder has
+  // nothing to release, since the outermost builder holds the captures for all of them.
+  disposeCaptures() {
+    if (!this.context.parent) {
+      for (let cap of this.context.captures) {
+        cap.dispose();
+      }
+      this.context.captures = [];
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // implements Exporter
 
@@ -174,6 +186,9 @@ mapImpl.sendMap = (hook: StubHook, path: PropertyPath, func: (promise: RpcPromis
     result = RpcPayload.fromAppReturn(withCallInterceptor(builder.pushCall.bind(builder), () => {
       return func(new RpcPromise(builder.makeInput(), []));
     }));
+  } catch (err) {
+    builder.disposeCaptures();
+    throw err;
   } finally {
     builder.unregister();
   }

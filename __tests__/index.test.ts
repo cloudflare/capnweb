@@ -2383,6 +2383,100 @@ describe("map() over RPC", () => {
     expect(await apis[1].ping()).toBe("pong");
     expect(await api.ping()).toBe("pong");
   });
+
+  it("a failing callback that captured the main stub leaves the session open", async () => {
+    class Api extends RpcTarget {
+      getNumbers() { return [1, 2]; }
+      use(api: RpcStub<Api>, n: number) { return n; }
+      ping() { return "pong"; }
+    }
+    await using harness = new TestHarness(new Api());
+    let api = harness.stub as any;
+    using numbers = api.getNumbers();
+    expect(() => numbers.map((n: any) => {
+      api.use(api, n);
+      throw new Error("callback failed");
+    })).toThrow("callback failed");
+    expect(() => numbers.map((n: any) => [api.use(api, n), new Api()]))
+        .toThrow("inside a mapper function");
+    expect(await api.ping()).toBe("pong");
+  });
+
+  // Each callback uses a stub from outside. The test harness checks that no import is leaked.
+  describe.each(["the server", "the client"])("with an outside stub hosted by %s", host => {
+    class Helper extends RpcTarget {
+      constructor(private log: string[]) { super(); }
+      add(n: number) { return n + 1; }
+      [Symbol.dispose]() { this.log.push("disposed"); }
+    }
+    class Api extends RpcTarget {
+      constructor(private log: string[]) { super(); }
+      getHelper() { return new Helper(this.log); }
+      getNumbers() { return [1, 2]; }
+      callAdd(helper: RpcStub<Helper>, n: number) { return helper.add(n); }
+    }
+
+    async function withHelper(
+        test: (helper: RpcStub<Helper>, api: RpcStub<Api>) => Promise<void>) {
+      let log: string[] = [];
+      await using harness = new TestHarness(new Api(log));
+      {
+        using helper: RpcStub<Helper> = host === "the server"
+            ? await harness.stub.getHelper() : new RpcStub(new Helper(log));
+        await test(helper, harness.stub);
+
+        // Neither the callback nor disposing its results took the caller's stub away.
+        expect(await helper.add(5)).toBe(6);
+        expect(log).toStrictEqual([]);
+      }
+      await pumpMicrotasks();
+      expect(log).toStrictEqual(["disposed"]);
+    }
+
+    it("can return it", () => withHelper(async (helper, api) => {
+      using numbers = api.getNumbers();
+      using result = await numbers.map(n => ({n, helper: helper.dup()}));
+      expect(result.map(x => x.n)).toStrictEqual([1, 2]);
+      expect(await Promise.all(result.map(x => x.helper.add(x.n)))).toStrictEqual([2, 3]);
+    }));
+
+    it("can pass and return the same dup", () => withHelper(async (helper, api) => {
+      using numbers = api.getNumbers();
+      using result = await numbers.map(n => {
+        let dup = helper.dup();
+        return {sum: api.callAdd(dup, n), helper: dup};
+      });
+      expect(result.map(x => x.sum)).toStrictEqual([2, 3]);
+      expect(await result[1].helper.add(7)).toBe(8);
+    }));
+
+    it("can return it from a nested map()", () => withHelper(async (helper, api) => {
+      using numbers = api.getNumbers();
+      using result = await numbers.map(_ => numbers.map(_ => helper.dup()));
+      expect(await result[1][0].add(7)).toBe(8);
+    }));
+
+    it("releases it if the callback fails", () => withHelper(async (helper, api) => {
+      using numbers = api.getNumbers();
+      expect(() => numbers.map(n => {
+        helper.add(n);
+        throw new Error("callback failed");
+      })).toThrow("callback failed");
+      expect(() => numbers.map(n => [helper.add(n), helper.dup(), new Helper([])]))
+          .toThrow("inside a mapper function");
+    }));
+
+    it("releases a dup returned by a nested map() if the outer callback fails",
+        () => withHelper(async (helper, api) => {
+      using numbers = api.getNumbers();
+      expect(() => numbers.map(_ => {
+        numbers.map(_ => helper.dup());
+        throw new Error("callback failed");
+      })).toThrow("callback failed");
+      expect(() => numbers.map(_ => [numbers.map(_ => helper.dup()), new Helper([])]))
+          .toThrow("inside a mapper function");
+    }));
+  });
 });
 
 describe("stub disposal over RPC", () => {
